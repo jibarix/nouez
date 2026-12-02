@@ -1,0 +1,179 @@
+# nouez
+
+A Claude Code plugin for Windows. It lets you:
+
+- **Open any project from your phone.** Use the Claude app to open, resume, list and close Claude Code sessions on your computer.
+- **Get a second opinion.** Claude can ask Codex or Antigravity to check a plan or review a change, or Codex to hunt a bug.
+- **Hand off coding.** Claude can give OpenCode a piece of code to write, then test and review it.
+- **See your usage.** One screen shows how much of your subscriptions is left, where they report it.
+
+## Requirements
+
+- Windows, with [Python](https://www.python.org/downloads/windows/) 3.9 or later from python.org.
+- [Claude Code](https://code.claude.com/docs/en/quickstart), signed in with a claude.ai account.
+- For the phone: the Claude app on the same account, and a plan with [Remote Control](https://code.claude.com/docs/en/remote-control#requirements). The computer must be on, awake and signed in to Windows.
+- For second opinions: [Codex](https://developers.openai.com/codex/cli/) or [Antigravity](https://antigravity.google/docs/cli-getting-started), installed and signed in.
+- To hand off coding: [OpenCode](https://opencode.ai), installed and set up. The phone needs none of the three.
+
+## Install
+
+```sh
+claude plugin marketplace add jibarix/nouez
+claude plugin install nouez@nouez
+```
+
+Then start a new Claude Code session and run `/nouez:setup`. It asks before it changes your settings, and can set up:
+
+- permission rules, so a consultant's reply comes back without a prompt each time;
+- a status line, if you have none, so nouez can see Claude Code's usage;
+- plugin auto-update;
+- the phone dispatcher. You run it once in a terminal; after that it starts when you sign in to Windows.
+
+When it finishes, run `/reload-plugins`.
+
+To remove nouez, run `/nouez:uninstall`, then `claude plugin uninstall nouez@nouez`.
+
+## From your phone
+
+In the Claude app, start a session on `dispatcher`, the name your computer shows up under. The first time, it offers to set up the phone and the folders that hold your projects. Then ask:
+
+> Which projects do I have?
+
+> Open a session in one of them.
+
+> Which sessions are open? Close the stuck one.
+
+Each project opens as its own session in the app. Anyone signed in to your claude.ai account can do this too. See [Security](#security).
+
+## Consultants
+
+In a project session, ask:
+
+> Before you commit, ask a consultant to look for bugs.
+
+> Ask Codex to check this plan.
+
+nouez also tells Claude to consult on its own: before commits that change behavior, on big design choices, on bugs it can't explain and for research. With OpenCode installed, it also tells Claude it may hand off coding. To turn both off, ask Claude to turn on nouez's `no_auto_consult` setting, then start a new session.
+
+| Consultant | Can do |
+|---|---|
+| Codex | Read files, run read-only commands and open web pages, in its read-only sandbox |
+| Antigravity | Read files and search the web |
+| OpenCode | Write files and run commands, under your own OpenCode settings |
+
+## Configuration
+
+Ask Claude to show or change nouez's settings.
+
+### Usage and model scores
+
+nouez sees Claude Code's usage through the status line that `/nouez:setup` adds. If you have your own PowerShell status line, read its input once, pass it to nouez, then use the same `$raw` for your own line. Put the command `/nouez:setup` shows you after the `&`:
+
+```powershell
+$raw = [Console]::In.ReadToEnd()
+$raw | & py -3 -I "C:/path/to/server.py" statusline --quiet
+$data = $raw | ConvertFrom-Json   # your own status line starts from here
+```
+
+nouez ships the list it picks models from. To also see live scores from [Artificial Analysis](https://artificialanalysis.ai), set `ARTIFICIAL_ANALYSIS_API_KEY` (a free key) as a Windows user environment variable.
+
+### Updates
+
+`/nouez:setup` can turn on auto-update. Claude Code then updates every plugin from this marketplace, without a review step. To update by hand:
+
+```sh
+claude plugin marketplace update nouez
+claude plugin update nouez@nouez
+```
+
+Then run `/reload-plugins`. If you use the phone, also run `/nouez:setup`, so the dispatcher gets the new version. Changes are in the [release notes](https://github.com/jibarix/nouez/releases).
+
+### From a clone
+
+Use the plugin or a clone, not both.
+
+```sh
+git clone https://github.com/jibarix/nouez.git
+claude mcp add --scope user consultants -- py -3 "C:/path/to/nouez/server.py"
+py -3 "C:/path/to/nouez/server.py" allow-rule
+py -3 "C:/path/to/nouez/server.py" dispatcher setup
+py -3 "C:/path/to/nouez/server.py" doctor
+```
+
+Add the rules `allow-rule` prints to `permissions.allow` in `~/.claude/settings.json`. `dispatcher setup` prints the next steps for the phone.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `StartConsultant` | Start a consultant for a project, or reuse one |
+| `SendConsultantMessage` | Send it a question or a change to review |
+| `GetConsultantReply` | Read its reply |
+| `GetConsultantHistory` | List its recent turns |
+| `ListConsultants` | List consultants |
+| `StopConsultant` | Stop one |
+| `ConsultantBudget` | Show usage and suggest a consultant |
+| `OpenClaudeSession` | Open a Claude Code session on the computer |
+| `ListClaudeSessions` | List running sessions |
+| `CloseClaudeSession` | Close one |
+| `ListProjects` | List project folders |
+| `TrustProject` | Record your trust in a project folder |
+| `NouezStatus` | Short status of everything |
+| `OpenStatusScreen` | Open the status screen on the computer |
+| `NouezSettings` | Show or change nouez's settings |
+| `RestoreClaudeConfig` | Find trust and MCP servers lost from Claude Code's settings |
+| `PhoneSetup` | Set up the phone (dispatcher only) |
+
+## Security
+
+To report a problem, see [SECURITY.md](SECURITY.md).
+
+### What leaves your computer
+
+nouez sends no telemetry. The web requests it makes itself:
+
+| To | Why |
+|---|---|
+| GitHub | Check for a new release. `NOUEZ_NO_UPDATE_CHECK=1` turns it off |
+| Artificial Analysis | Model scores, only if you set a key; it sends the key |
+| BullshitBench (GitHub Pages) | Model scores |
+
+The tools you installed send the rest:
+
+- **Codex** sends messages, and what it reads, to OpenAI. **Antigravity** sends them to Google. **OpenCode** sends them to the provider chosen for that message, or the one in your OpenCode settings. Claude may start these on its own.
+- All three can read files on your computer, secrets included. Codex and Antigravity can search the web, Codex can open web pages, and OpenCode can do what its settings allow. Text in a file or on a web page can try to trick them into sending file text out this way.
+- When Claude asks Antigravity to review your uncommitted changes, their text goes along by default. That includes deleted lines, new files you haven't added to git and, when Claude compares with another branch, your commits since then. Some new files are left out because their names look like secrets. Changes to files git already tracks are not checked that way, so a tracked `.env` can be sent.
+- Phone sessions, and what nouez's tools return, go through Anthropic.
+
+### What it can do
+
+- **Codex** runs commands without asking, in its read-only sandbox, with its add-ons off. **Antigravity** runs with deny rules for writing, commands, MCP tools and URL actions; none covers its `schedule` tool.
+- **OpenCode** can write files and run commands, as your OpenCode settings allow.
+- **Git:** saving your changes for a review runs git, which can run filters set up in your git settings.
+- **The phone:** anyone signed in to your claude.ai account can use the dispatcher to open, resume and close Claude Code sessions on your computer. Closing one ends its running work. They can also make project folders and add projects folders, even your whole home folder after a warning, unless you installed the dispatcher with `--no-projects`.
+- **Trust:** a trusted folder's settings, hooks and MCP servers can run, including ones added later. Before nouez records trust, it gives Claude a report of what would run. Your Claude Code permissions decide whether you are asked. The exception: inside a projects folder (picked by you, added from the phone, or the install default), a project whose settings run and allow nothing is trusted without asking, and the report comes after. To stop nouez recording trust, turn on its `no_trust_write` setting.
+
+### What it keeps
+
+In `%LOCALAPPDATA%\nouez`. Setup backs up the `settings.json` files it edits beside the originals. Copies of `~/.claude.json` are kept in `%LOCALAPPDATA%\nouez\claude-json-backups`.
+
+| What | Kept |
+|---|---|
+| Saved review patches (can contain secrets), reply copies and review rounds | 14 days |
+| Antigravity and OpenCode messages and replies, with any changes sent in them | Until the consultant is stopped, then 90 days |
+| Copies of `~/.claude.json` (can contain secrets) | Newest 20 |
+| Usage log (the `no_usage_log` setting turns it off) | A new one starts at 20 MB or 30 days; old ones stay a year, up to 100 MB |
+
+Clean-up happens when nouez runs. Codex, Antigravity, OpenCode and Claude Code also keep their own history, which nouez doesn't clean up.
+
+## Troubleshooting
+
+Run `/nouez:setup`, or `server.py doctor` from a clone. It lists problems it finds and how to fix them.
+
+## Contributing
+
+Bugs and ideas: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)
