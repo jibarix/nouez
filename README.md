@@ -46,6 +46,8 @@ In the Claude app, start a session on `dispatcher`, the name your computer shows
 
 > Which sessions are open? Close the stuck one.
 
+To keep the session windows off the computer's screen, ask Claude in a project session (not the dispatcher) to turn on nouez's `hide_windows` setting. Sessions opened after that run without a visible window. Ask *"show the window of ..."* to see one, and *"hide it"* to put it away; the session keeps running either way.
+
 Each project opens as its own session in the app. A project outside your projects folders that you haven't trusted yet may need you at the computer, to answer Claude Code's trust question. For a git worktree, trust can go to its main checkout. Anyone signed in to your claude.ai account can do this too. See [Security](#security).
 
 ## Consultants
@@ -119,6 +121,7 @@ Add the rules `allow-rule` prints to `permissions.allow` in `~/.claude/settings.
 | `OpenClaudeSession` | Open a Claude Code session on the computer |
 | `ListClaudeSessions` | List running sessions |
 | `CloseClaudeSession` | Close one |
+| `ShowClaudeWindow` | Show or hide one's window (Windows) |
 | `ListProjects` | List project folders |
 | `TrustProject` | Record your trust in a project folder |
 | `NouezStatus` | Short status of everything |
@@ -154,7 +157,7 @@ The tools you installed send the rest:
 - **Codex** runs commands without asking, in its read-only sandbox, with its add-ons off. **Antigravity** runs with deny rules for writing, commands, MCP tools and URL actions; none covers its `schedule` tool.
 - **OpenCode** can write files and run commands, as your OpenCode settings allow.
 - **Git:** nouez runs git to save your changes for a review and to compare your project before and after OpenCode works. Git can then run filters set up in your git settings.
-- **The phone:** anyone signed in to your claude.ai account can use the dispatcher to open, resume and close Claude Code sessions on your computer. Closing one ends its running work. They can also make project folders and add projects folders, even your whole home folder after a warning, unless you installed the dispatcher with `--no-projects`.
+- **The phone:** anyone signed in to your claude.ai account can use the dispatcher to open, resume, show, hide and close Claude Code sessions on your computer. Closing one ends its running work. They can also make project folders and add projects folders, even your whole home folder after a warning, unless you installed the dispatcher with `--no-projects`.
 - **Trust:** a trusted folder's settings, hooks and MCP servers can run, including ones added later. Before nouez records trust, it gives Claude a report of what would run. Your Claude Code permissions decide whether you are asked. The exception: inside a projects folder (picked by you, added from the phone, or the install default), a project whose settings run and allow nothing is trusted without asking, and the report comes after. To stop nouez recording trust, turn on its `no_trust_write` setting.
 
 ### What it keeps

@@ -72,7 +72,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.37.6"
+SERVER_VERSION = "0.38.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -6038,10 +6038,10 @@ def launch(argv, how, **kwargs):
     raise BridgeError(f"{how} didn't open (exit code {code}{': ' + said if said else ''})")
 
 
-def launch_console(argv, how, cwd):
+def launch_console(argv, how, cwd, **kwargs):
     """Windows without Windows Terminal: run argv in a console of its own, its output shown there,
     and raise BridgeError if it ends with an error within LAUNCH_GRACE seconds."""
-    proc = popen_outside_job(argv, required=True, cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    proc = popen_outside_job(argv, required=True, cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE, **kwargs)
     try:
         code = proc.wait(LAUNCH_GRACE)
     except subprocess.TimeoutExpired:
@@ -6174,30 +6174,50 @@ def claude_spec_path(path):
 
 
 def run_claude(spec_path):
-    """The `claude` subcommand: start an interactive Claude Code session with Remote Control, as if
-    the user had opened a terminal and typed it. Reads its settings from a file OpenClaudeSession
-    wrote, so no prompt text passes through a command line."""
+    """The `claude` subcommand: start_claude, and before it ends (or fails) its window is shown if
+    it is hidden, so neither an error nor a window the terminal keeps open stays out of sight. Not
+    when CloseClaudeSession ended the session: that looks at the window itself."""
+    closed = False
+    mark_helper()
+    try:
+        code, closed = start_claude(spec_path)
+        return code
+    finally:
+        if os.name == "nt" and not closed:
+            reveal_own_window()
+
+
+def refuse_claude(why):
+    """Say in the helper's window, shown if it is hidden, why claude didn't start; (exit code, False)."""
+    print(why)
+    reveal_own_window()
+    input("Press Enter to close.")
+    return 1, False
+
+
+def start_claude(spec_path):
+    """Start an interactive Claude Code session with Remote Control, as if the user had opened a
+    terminal and typed it: (exit code, whether CloseClaudeSession ended it). Reads its settings from a
+    file OpenClaudeSession wrote, so no prompt text passes through a command line."""
     path = claude_spec_path(spec_path)
     if path is None:
         print(f"{spec_path} isn't a file OpenClaudeSession wrote in nouez's {CLAUDE_SPECS} folder, so it was "
               "neither read nor deleted.")
-        return 1
+        return 1, False
     try:
         with io.TextIOWrapper(open_own_file(path), encoding="utf-8") as f:
             spec = json.load(f)
     finally:
         remove_cache_file(path)
+    _opened_hidden[0] = bool(spec.get("hidden"))
     env = fresh_claude_env(os.environ)
     exe = find_program("claude", env.get("PATH"))
     if not exe:
-        print("claude isn't on PATH. Open a terminal and run claude yourself.")
-        input("Press Enter to close.")
-        return 1
+        return refuse_claude("claude isn't on PATH. Open a terminal and run claude yourself.")
     name = spec["name"]
     if not isinstance(name, str) or not CLAUDE_SESSION_NAME.fullmatch(name):
-        print("This session's name can't be passed to claude safely. Open a terminal and run claude yourself.")
-        input("Press Enter to close.")
-        return 1
+        return refuse_claude("This session's name can't be passed to claude safely. Open a terminal and run "
+                             "claude yourself.")
     argv = [exe, "--remote-control", name, "--name", name]
     if spec.get("model"):
         argv += ["--model", spec["model"]]
@@ -6206,9 +6226,8 @@ def run_claude(spec_path):
         env["CLAUDE_CODE_EFFORT_LEVEL"] = spec["effort"]  # it outranks --effort, so one inherited can't win
     if spec.get("resume"):
         if not CLAUDE_SESSION_ID.fullmatch(str(spec["resume"])):
-            print("This session id can't be passed to claude safely. Open a terminal and run claude --resume yourself.")
-            input("Press Enter to close.")
-            return 1
+            return refuse_claude("This session id can't be passed to claude safely. Open a terminal and run "
+                                 "claude --resume yourself.")
         # A fork: a new conversation id with the whole history. Resumed under its own id, a
         # conversation reattaches to its old Remote Control session, which an account that came to
         # require trusted devices refuses ("Trusted devices now required"); a fork gets a new one.
@@ -6222,29 +6241,193 @@ def run_claude(spec_path):
         prompt = None
     if prompt:
         argv += ["--", prompt]  # so a prompt starting with "-" can't pass for an option
-    child = subprocess.Popen(argv, cwd=spec["cwd"], env=env)
+    child, done = subprocess.Popen(argv, cwd=spec["cwd"], env=env), threading.Event()
+    if spec.get("hidden"):
+        if exe.lower().endswith((".cmd", ".bat")):
+            reveal_own_window()  # its session couldn't be shown later: cmd is between it and the helper
+        else:
+            threading.Thread(target=reveal_unless_registered, args=(child, done), daemon=True).start()
     launch = spec.get("launch")
     if isinstance(launch, str) and LAUNCH_FILE.fullmatch(launch + ".json"):
         threading.Thread(target=note_launch, args=(launch, child), daemon=True).start()
     code = child.wait()
+    done.set()
     marker = close_marker(child.pid)
     if os.path.exists(marker):
         # CloseClaudeSession ended it. Exit cleanly so the terminal closes this window.
         remove_file(marker)
-        return 0
-    return code
+        return 0, True
+    return code, False
 
 
-def open_window(cwd, argv, title):
-    """Run `argv` in a new terminal window (Windows only). Returns a description of what opened."""
+def hidden_start():
+    """The Popen argument that starts a program with its first window hidden."""
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 0  # SW_HIDE
+    return {"startupinfo": info}
+
+
+def open_window(cwd, argv, title, hidden=False):
+    """Run `argv` in a new terminal window (Windows only), hidden if asked. Returns a description of
+    what opened."""
     if os.name != "nt":
         raise BridgeError(WINDOWS_ONLY)
-    kwargs = {"cwd": cwd, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL}
+    start = hidden_start() if hidden else {}
+    kwargs = {"cwd": cwd, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, **start}
     wt = which("wt")
     if wt:
         return launch([wt, "-w", "new", *map(wt_escape, ["-d", cwd, "--title", title, *argv])],
                       "a new Windows Terminal window", **kwargs)
-    return launch_console(argv, "a new console window", cwd)
+    return launch_console(argv, "a new console window", cwd, **start)
+
+
+# A session's window (Windows only): its terminal's, found from the helper that runs in it.
+
+SHOW_WAIT = 2.0  # seconds for Windows to show or hide a window once asked
+WINDOW_MARK = "nouez-window"  # on a window nouez last hid (1) or showed (2)
+HELPER_MUTEX = "Local\\nouez-claude-helper-{}"  # held by a helper that shows its hidden window as it ends
+_opened_hidden = [True]  # in the helper: whether the window it opened in, perhaps hidden, is still to be marked
+_helper_mutex = []
+
+
+def mark_helper():
+    """In the helper: hold its mutex until it ends, for ShowClaudeWindow (helper_shows_itself)."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.restype = ctypes.c_void_p
+            k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            _helper_mutex.append(k32.CreateMutexW(None, False, HELPER_MUTEX.format(os.getpid())))
+        except Exception as e:
+            log("helper:", repr(e))
+
+
+def helper_shows_itself(pid):
+    """Whether the helper shows its hidden window as it ends: 0.38.0's does, an earlier nouez's doesn't."""
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenMutexW.restype = ctypes.c_void_p
+    k32.OpenMutexW.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_wchar_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k32.OpenMutexW(0x00100000, False, HELPER_MUTEX.format(pid))  # SYNCHRONIZE
+    if handle:
+        k32.CloseHandle(handle)
+    return bool(handle)
+
+
+def console_windows():
+    """[(pid, window)] of this desktop's console windows: the process Windows says each belongs to
+    (its first program: for a session OpenClaudeSession opened, the helper) and the window it shows
+    in, a Windows Terminal window or, without Windows Terminal, the console's own. A console with
+    neither (such as one in an editor) is left out."""
+    c, w, user32, _ = _win_api()
+    screen, found = WindowsScreen(), []
+
+    def each(hwnd, _):
+        name = c.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, name, 64)
+        if name.value in ("PseudoConsoleWindow", "ConsoleWindowClass"):
+            owner = screen.owner(hwnd)
+            window = owner if screen.is_wt(owner) else hwnd if name.value == "ConsoleWindowClass" else 0
+            pid = w.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, c.byref(pid))
+            if window:
+                found.append((pid.value, window))
+        return True
+
+    if not user32.EnumWindows(c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)(each), 0):
+        raise OSError("Windows couldn't list the open windows")
+    return found
+
+
+def helper_window(pid):
+    """(window, how many consoles show in it) for the helper process `pid`, or (None, 0)."""
+    windows = console_windows()
+    window = next((hwnd for owner, hwnd in windows if owner == pid), None)
+    return window, sum(hwnd == window for _, hwnd in windows) if window else 0
+
+
+def window_visible(window):
+    return bool(_win_api()[2].IsWindowVisible(window))
+
+
+def set_window(window, show, front=True):
+    """Show (`front`: and bring forward) or hide `window`, and whether Windows then says so. The
+    calls are posted, so a hung window can't hold this."""
+    user32 = _win_api()[2]
+    if not show and not window_visible(window):
+        return True  # already hidden, perhaps by the user, so not marked as nouez's
+    if not show:
+        user32.ShowWindowAsync(window, 0)  # SW_HIDE
+    elif user32.IsIconic(window):
+        user32.ShowWindowAsync(window, 9)  # SW_RESTORE
+    else:
+        user32.ShowWindowAsync(window, 5 if front else 8)  # SW_SHOW, SW_SHOWNA
+    deadline = time.monotonic() + SHOW_WAIT
+    while window_visible(window) != show and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if window_visible(window) == show:
+        user32.SetPropW(window, WINDOW_MARK, 2 if show else 1)
+    if show and front:
+        user32.SetForegroundWindow(window)
+    return window_visible(window) == show
+
+
+def nouez_hid(window):
+    """Whether `window` is hidden and nouez hid it. A hidden one without nouez's mark is the user's own doing."""
+    return not window_visible(window) and _win_api()[2].GetPropW(window, WINDOW_MARK) == 1
+
+
+def mark_opened_hidden():
+    """In the helper of a session opened hidden: mark its window as hidden by nouez. Once only, for the
+    window it opened in: its tab may later be in another, which the user may have put away."""
+    if not _opened_hidden[0]:
+        return
+    window, consoles = helper_window(os.getpid())
+    user32 = _win_api()[2]
+    if window and consoles == 1 and not window_visible(window) and not user32.GetPropW(window, WINDOW_MARK):
+        _opened_hidden[0] = not user32.SetPropW(window, WINDOW_MARK, 1)
+    elif window:
+        _opened_hidden[0] = False
+
+
+def reveal_own_window():
+    """In the `claude` helper: show the window it runs in, if nouez hid that. One the user put away
+    (minimized to the notification area) stays away."""
+    try:
+        mark_opened_hidden()
+        window, _ = helper_window(os.getpid())
+        if window and nouez_hid(window):
+            set_window(window, True, front=False)
+    except Exception as e:  # a nicety: never a reason for the session to fail
+        log("window:", repr(e))
+
+
+def reveal_unless_registered(child, done):
+    """In the helper of a session opened hidden: show the window unless the session is registered
+    within CONNECT_SECONDS, as until then ShowClaudeWindow can't find it and it may be waiting for
+    an answer. One registered by another process than `child` (a batch script's) can't be found either."""
+    deadline, registered, look = time.monotonic() + CONNECT_SECONDS, False, 0
+    while time.monotonic() < deadline:
+        try:
+            mark_opened_hidden()
+        except Exception as e:
+            log("window:", repr(e))
+        try:
+            if not registered and time.monotonic() >= look:
+                look = time.monotonic() + 1
+                registered = any(s["pid"] == child.pid and s["helper"] == os.getpid() for s in claude_sessions())
+        except Exception as e:
+            log("claude_sessions:", repr(e))
+        if registered and not _opened_hidden[0]:
+            return
+        if done.wait(0.1 if _opened_hidden[0] else 1):
+            return
+    if not registered:
+        reveal_own_window()
+    _opened_hidden[0] = False
 
 
 # The status screen's window (Windows only). The status screen OpenStatusScreen opens
@@ -6337,6 +6520,10 @@ def _win_api():
     for dll, name, res, args in (
             (user32, "IsWindow", w.BOOL, [w.HWND]), (user32, "IsWindowVisible", w.BOOL, [w.HWND]),
             (user32, "IsIconic", w.BOOL, [w.HWND]),
+            (user32, "SetPropW", w.BOOL, [w.HWND, w.LPCWSTR, w.HANDLE]),
+            (user32, "GetPropW", w.HANDLE, [w.HWND, w.LPCWSTR]),
+            (user32, "EnumWindows", w.BOOL, [ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM), w.LPARAM]),
+            (user32, "GetWindowThreadProcessId", w.DWORD, [w.HWND, P(w.DWORD)]),
             (user32, "ShowWindowAsync", w.BOOL, [w.HWND, I]), (user32, "SetForegroundWindow", w.BOOL, [w.HWND]),
             (user32, "GetWindow", w.HWND, [w.HWND, w.UINT]),
             (user32, "GetClassNameW", I, [w.HWND, w.LPWSTR, I]),
@@ -8409,14 +8596,18 @@ def open_claude_session(args, cancel=None, progress=None):
     resume = None
     if args.get("resume"):
         resume, resume_note = resume_target(args["resume"], cwd, before, launch_records())
+    # Shown when someone may have to answer at the computer: the trust or MCP server question.
+    hidden = switch_on("hide_windows") and trusted is True and not asks
     launch, spec = new_launch(cwd, resume, before), None
     try:
         fd, spec = tempfile.mkstemp(prefix="nouez-claude-", suffix=".json", dir=claude_specs_folder(create=True))
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"cwd": cwd, "name": name, "prompt": prompt, "model": model, "effort": effort,
                        **({"resume": resume} if resume else {}),
+                       **({"hidden": True} if hidden else {}),
                        **({"launch": launch} if launch else {})}, f)
-        how = open_window(cwd, [sys.executable, "-I", os.path.abspath(__file__), "claude", spec], f"Claude: {name}")
+        how = open_window(cwd, [sys.executable, "-I", os.path.abspath(__file__), "claude", spec], f"Claude: {name}",
+                          hidden=hidden)
     except BaseException:
         if spec:  # half written, or no window opened to read it
             remove_file(spec)
@@ -8427,6 +8618,11 @@ def open_claude_session(args, cancel=None, progress=None):
         f"Opened {how} in {cwd} running Claude Code ({model}, {effort} effort) with Remote Control, named \"{name}\". It is a "
         "normal session: its transcript is saved and it can be resumed later. It appears in the "
         "Claude app's session list under that name once it connects, in a few seconds."])
+    if hidden:
+        out += (" nouez asked for a hidden window (the hide_windows setting). ListClaudeSessions says whether it is "
+                f"hidden, and ShowClaudeWindow shows it. It shows by itself when the session isn't registered within "
+                f"{CONNECT_SECONDS} seconds, when it ends, and when claude is a batch script (then it is used at the "
+                "computer: ShowClaudeWindow can't find it).")
     if resume:
         out += " " + resume_note
     if already:
@@ -8691,6 +8887,16 @@ def remote_dropped(s, cancel=None):
     return False
 
 
+def hidden_session(session):
+    """Whether the window of a session OpenClaudeSession opened is known to be hidden."""
+    try:
+        window, _ = helper_window(session["helper"]) if os.name == "nt" else (None, 0)
+        return bool(window) and not window_visible(window)
+    except Exception as e:  # a detail of a list
+        log("window:", repr(e))
+        return False
+
+
 def describe_sessions(sessions, own):
     if not sessions:
         return "No Claude Code sessions are running on this computer."
@@ -8703,6 +8909,8 @@ def describe_sessions(sessions, own):
             notes.append(TRUST_DROP_NOTE + f" (conversation id {s['session_id']})")
         if s["helper"]:
             notes.append("opened by OpenClaudeSession")
+            if hidden_session(s):
+                notes.append("window hidden")
         if s["pid"] in own:
             notes.append("this session")
         rows.append(f"- {s['name']} (pid {s['pid']}): {s['cwd']} [{', '.join(notes)}]")
@@ -9003,30 +9211,83 @@ def close_status_screen(args, cancel=None, progress=None):
         time.sleep(0.1)
 
 
-def close_claude_session(args, cancel=None, progress=None):
-    name, pid, conversation = args.get("name"), args.get("pid"), args.get("session_id")
+def pick_session(args, what, own):
+    """The one running session `args` names by name or pid; `what` says what it is picked for."""
+    name, pid = args.get("name"), args.get("pid")
     if not name and pid is None:
-        raise BridgeError("Pass the name or pid of the session to close. ListClaudeSessions lists them.")
+        raise BridgeError(f"Pass the name or pid of the session to {what}. ListClaudeSessions lists them.")
     if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int)):
         raise BridgeError("pid must be an integer.")
-    if conversation is not None and not (isinstance(conversation, str)
-                                         and CLAUDE_SESSION_ID.fullmatch(conversation.strip())):
-        raise BridgeError("session_id must be a conversation id, as ListClaudeSessions shows it.")
-    sessions, own = claude_sessions(), own_claude_pids()
+    sessions = claude_sessions()
     matches = [s for s in sessions if (pid is None or s["pid"] == pid) and (not name or s["name"] == name)]
     if not matches:
         raise BridgeError("No running Claude Code session matches. " + describe_sessions(sessions, own))
     if len(matches) > 1:
         raise BridgeError(f"Several sessions are named {name}: "
                           + ", ".join(f"pid {s['pid']} in {s['cwd']}" for s in matches) + ". Pass pid to pick one.")
-    target = matches[0]
+    return matches[0]
+
+
+def show_claude_window(args, cancel=None, progress=None):
+    if os.name != "nt":
+        raise BridgeError(WINDOWS_ONLY)
+    show = args.get("show", True)
+    if not isinstance(show, bool):
+        raise BridgeError("show must be true (show the window) or false (hide it).")
+    target = pick_session(args, "show or hide", own_claude_pids())
+    who = f"{target['name']} (pid {target['pid']})"
+    if not target["helper"]:
+        raise BridgeError(f"{who} isn't in a window OpenClaudeSession opened, so nouez leaves its window alone.")
+    try:
+        window, consoles = helper_window(target["helper"])
+        if process_start(target["helper"]) != target["helper_start"]:
+            raise BridgeError(f"{who} has just ended. Nothing was shown or hidden.")
+        if not window:
+            raise BridgeError(f"nouez couldn't find {who}'s window. Nothing was shown or hidden.")
+        if not show and consoles > 1:
+            raise BridgeError(f"{who} shares its terminal window with other tabs or panes ({consoles - 1}), "
+                              "which would be hidden with it. Nothing was "
+                              "hidden: its tab can be dragged out into a window of its own first.")
+        already = not show and not window_visible(window)
+        done = set_window(window, show)
+        if not show and not already and helper_window(target["helper"]) != (window, 1):  # a tab moved meanwhile
+            undone = set_window(window, True, front=False)
+            raise BridgeError(f"{who}'s tab, or another one, moved while its window was being hidden, so that window "
+                              + ("was shown again." if undone else "was asked to show again, but Windows didn't do it."))
+        alone = show or helper_shows_itself(target["helper"])
+    except OSError as e:
+        raise BridgeError(f"nouez couldn't read the open windows ({e}). Nothing was shown or hidden.") from None
+    if not done:
+        raise BridgeError(f"Windows didn't {'show' if show else 'hide'} {who}'s window when asked.")
+    if show:
+        return (f"{who}'s window is shown on the computer."
+                + (" It has other tabs, so another may be in front." if consoles > 1 else ""))
+    if already:
+        return f"{who}'s window was already hidden, so nothing changed. ShowClaudeWindow shows it."
+    return (f"{who}'s window is hidden; the session keeps running. ShowClaudeWindow shows it again. Closing the "
+            "window, rather than hiding it, would end the session."
+            + ("" if alone else " An earlier nouez opened it: if the session ends with an error, or its terminal keeps "
+               "windows open, the window stays hidden, so show it before ending the session, or end it with "
+               "CloseClaudeSession."))
+
+
+def close_claude_session(args, cancel=None, progress=None):
+    conversation = args.get("session_id")
+    if conversation is not None and not (isinstance(conversation, str)
+                                         and CLAUDE_SESSION_ID.fullmatch(conversation.strip())):
+        raise BridgeError("session_id must be a conversation id, as ListClaudeSessions shows it.")
+    own = own_claude_pids()
+    target = pick_session(args, "close", own)
     if target["pid"] in own:
         raise BridgeError("That is the session you are running in; it can't close itself.")
     if conversation is not None and str(target["session_id"] or "").lower() != conversation.strip().lower():
         raise BridgeError(f"{target['name']} (pid {target['pid']}) now has another conversation than "
                           f"{conversation.strip()}, so it wasn't closed. Show the user ListClaudeSessions again.")
+    left = hidden_window(target)
     end_session(target)
-    if target["helper"]:
+    if left and reveal_left(left):
+        where = "; its terminal kept its window open, so that was shown"
+    elif target["helper"]:
         where = "and its window"
     elif os.name == "nt":
         where = "(its terminal stays open at the shell prompt)"
@@ -9039,6 +9300,31 @@ def close_claude_session(args, cancel=None, progress=None):
     else:
         again = f"`claude --resume` in {target['cwd']} picks it up again."
     return f"Closed {target['name']} (pid {target['pid']}) {where}. Its transcript is kept: {again}"
+
+
+def hidden_window(session):
+    """The window of a session OpenClaudeSession opened, if nouez hid it, or None."""
+    try:
+        window = helper_window(session["helper"])[0] if session["helper"] and os.name == "nt" else None
+        return window if window and nouez_hid(window) else None
+    except Exception as e:  # never a reason not to close it
+        log("window:", repr(e))
+        return None
+
+
+def reveal_left(window):
+    """Show the hidden window of a session that has ended if its terminal keeps it open (Windows
+    Terminal's closeOnExit "never"), for the user to close. Whether it did."""
+    try:
+        screen, deadline = WindowsScreen(), time.monotonic() + SHOW_WAIT
+        while time.monotonic() < deadline:
+            if not screen.is_wt(window):
+                return False
+            time.sleep(0.1)
+        return set_window(window, True, front=False)
+    except Exception as e:
+        log("window:", repr(e))
+        return False
 
 
 def git_root(path):
@@ -16189,6 +16475,24 @@ def tool_schemas():
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
     {
+        "name": "ShowClaudeWindow",
+        "description": (
+            "Show or hide the terminal window of a Claude Code session OpenClaudeSession opened on the "
+            "user's computer; the session keeps running either way. Use it when the user asks to show "
+            "or hide a session's window or terminal. The hide_windows setting (NouezSettings) is "
+            "whether new sessions open hidden."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "The session's name, as ListClaudeSessions shows it."},
+                "pid": {"type": "integer", "description": "The session's process id from ListClaudeSessions, to pick one of several with the same name."},
+                "show": {"type": "boolean", "description": "true (the default) shows the window, false hides it."},
+            },
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
         "name": "CloseClaudeSession",
         "description": (
             "Close one Claude Code session running on the user's computer, for example a stuck one: "
@@ -16316,6 +16620,7 @@ HANDLERS = {
     "TrustProject": trust_project,
     "ListClaudeSessions": list_claude_sessions,
     "CloseClaudeSession": close_claude_session,
+    "ShowClaudeWindow": show_claude_window,
     "ListProjects": list_projects,
     "OpenStatusScreen": open_status_screen,
     "CloseStatusScreen": close_status_screen,
@@ -16340,6 +16645,7 @@ ROLES = {
     "TrustProject": ANYWHERE,
     "ListClaudeSessions": ANYWHERE,
     "CloseClaudeSession": ANYWHERE,
+    "ShowClaudeWindow": ANYWHERE,
     "ListProjects": ANYWHERE,
     "OpenStatusScreen": ANYWHERE,
     "CloseStatusScreen": DISPATCHER_ONLY,
@@ -16658,7 +16964,7 @@ DISPATCHER_SIGN_IN_TRIES = 12       # looks at nouez's sign-in start, 5 s apart,
 NOUEZ_HEAD = b'"""nouez: MCP server'  # how nouez's server.py starts: a sign-in start running another server.py isn't nouez's
 DISPATCHER_TOOLS = ("OpenClaudeSession", "ListClaudeSessions", "ListProjects", "CloseClaudeSession",
                     "NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus", "OpenStatusScreen",
-                    "CloseStatusScreen")
+                    "CloseStatusScreen", "ShowClaudeWindow")
 # The tools setup gives allow rules to, in this order; what the dispatcher may call is ROLES, and
 # TrustProject, which it may call, gets none.
 # Tools added to DISPATCHER_TOOLS after the first dispatchers were set up: the supervisor adds their
@@ -16666,12 +16972,14 @@ DISPATCHER_TOOLS = ("OpenClaudeSession", "ListClaudeSessions", "ListProjects", "
 DISPATCHER_TOOLS_ADDED = ("NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus")
 # Tools whose rule only `setup` gives: nouez before 0.33 gave OpenStatusScreen's rule too, so its absence
 # may be the user's removal, which the supervisor must not undo; nor does it count as a rule changed.
-# CloseStatusScreen goes with it.
-DISPATCHER_TOOLS_SETUP_ONLY = ("OpenStatusScreen", "CloseStatusScreen")
+# CloseStatusScreen goes with it, and ShowClaudeWindow: without its rule, Claude Code asks on the phone.
+DISPATCHER_TOOLS_SETUP_ONLY = ("OpenStatusScreen", "CloseStatusScreen", "ShowClaudeWindow")
 TERMINAL_CODES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 # The status line claude remote-control redraws: `·✔︎· Connected · dispatcher`, `·|· Reconnecting · dispatcher`.
 STATUS_LINE = re.compile(r"^[^\w]{0,12}(Connected|Reconnected|Reconnecting|Connecting|Disconnected|[Nn]ot [Cc]onnected)"
                          r"\s+·\s+\S")
+# What it prints once after a drop, before the status line is redrawn: `[14:03:19] Reconnected after 2s`.
+RECONNECTED_LINE = re.compile(r"\[\d{2}:\d{2}:\d{2}\] Reconnected after \d[\d.]*[a-z]+(?: \d+[a-z]+)*")
 PYTHON_NAME = re.compile(r"pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?", re.I)  # the program a sign-in start runs
 DISPATCHER_USAGE = ("usage: server.py dispatcher setup [--folder DIR] [--projects DIR]... [--no-projects] [--dry-run] "
                     "[--statusline]\n"
@@ -16715,6 +17023,7 @@ project's own session.
 - **Status:** for "status?", `NouezStatus`, in a few lines. `OpenStatusScreen` only when the user
   asks to see the status screen on the computer, and `CloseStatusScreen` only when they ask to close
   it (they may call it the dashboard).
+- **Windows:** `ShowClaudeWindow` shows or hides a session's window on the computer when the user asks.
 
 ## Trust
 
@@ -16850,6 +17159,9 @@ SWITCHES = {
                         "nouez doesn't ask GitHub for its latest release"),
     "no_auto_close": ("NOUEZ_NO_AUTO_CLOSE", "1", False, "the next sweep",
                       "nouez never closes idle consultants by itself"),
+    "hide_windows": ("NOUEZ_HIDE_WINDOWS", "1", False, "the next session opened",
+                     "OpenClaudeSession opens its windows hidden, but for a session that may wait for an answer at "
+                     "the computer (ShowClaudeWindow shows or hides one)"),
 }
 # Switches of earlier versions: a settings file may still hold them, and they are ignored there.
 REMOVED_SWITCHES = {"no_user_sessions": ONLY_OURS, "ask_user_session": ONLY_OURS,
@@ -17640,11 +17952,14 @@ class DispatcherState:
         return True
 
 
-def dispatcher_link(line):
+def dispatcher_link(line, ended=True):
     """For a line claude remote-control printed: True for its status line saying it is connected
-    (`·✔︎· Connected · dispatcher`, or Reconnected), False for one saying it isn't (Connecting,
+    (`·✔︎· Connected · dispatcher`, or Reconnected) or that it is again (`[14:03:19] Reconnected after
+    2s`, only as a whole line that has `ended`), False for one saying it isn't (Connecting,
     Reconnecting, Disconnected, Not connected), None for any other line, one that only mentions
     those words included. A line not ended yet counts only once the name after `·` has begun."""
+    if ended and RECONNECTED_LINE.fullmatch(line):
+        return True
     found = STATUS_LINE.match(line)
     return None if not found else found.group(1) in ("Connected", "Reconnected")
 
@@ -17661,9 +17976,9 @@ def dispatcher_output(stream, state, linked, run=None):
     decode = codecs.getincrementaldecoder("utf-8")("replace").decode
     read = getattr(stream, "read1", None) or stream.read
 
-    def look(part):
+    def look(part, ended=True):
         line = TERMINAL_CODES.sub("", part).strip()
-        up = dispatcher_link(line)
+        up = dispatcher_link(line, ended)
         if up is False:
             state.link(False, run)
         elif up:
@@ -17686,7 +18001,7 @@ def dispatcher_output(stream, state, linked, run=None):
             if line:
                 recent.append(line)
         if pending:
-            look(pending)
+            look(pending, False)
         if not chunk:
             return
 
@@ -18518,6 +18833,7 @@ DISPATCHER_MD_EARLIER = {
     "b6e9ba3584c2b78534a5c8dced8bcb6bda4bbcac5ff0d33de897f9b65f78a75e": "0.30.0",  # to 0.32.0
     "3d5808a283576cd93333a23155630fa88845254c42740d819da52306f4c8d784": "0.33.0",  # to 0.35.1
     "9cdbe5eb8809d364bcb6534db56fcce8f06ade847e395c4563760ae53e77f8bc": "0.36.0",  # to 0.37.4
+    "d214059c86f43de36ca9416a4820462f21f3a083c404d64c1077d64423095741": "0.37.5",  # to 0.37.6
 }
 DISPATCHER_MD_PROJECTS = "only directly inside `"  # what came before the projects folder in 0.23.0 and 0.24.0
 
