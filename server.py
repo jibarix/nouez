@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.40.0"
+SERVER_VERSION = "0.40.1"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -2018,9 +2018,7 @@ def scan_codex_file(path, entry, state):
     """Add a Codex session file's new token use to entry["weeks"] (from the running totals in its
     token_count events), note whose session it is, and keep the newest usage it reports."""
     weeks = entry.setdefault("weeks", {})
-    for line in new_lines(path, entry):
-        if b'"session_meta"' not in line and b'"token_count"' not in line:
-            continue
+    for line in new_lines(path, entry, (b'"session_meta"', b'"token_count"')):
         try:
             o = json.loads(line)
         except ValueError:
@@ -5124,7 +5122,7 @@ def cache_folder(*parts, create=False):
 
 def checked_parent(path):
     """Make the folder `path` goes in, checked as checked_folder does from nouez's cache folder
-    down when it is inside it (the cache folder itself is trusted: docs/how-it-works.md, Files), else just that
+    down when it is inside it (the cache folder itself is trusted), else just that
     folder. Raises OSError for a link or a junction on the way."""
     folder = os.path.dirname(os.path.abspath(path))
     root = os.path.abspath(nouez_cache_dir())
@@ -10415,7 +10413,7 @@ AA_TIMEOUT = 10  # seconds per page
 AA_PAGE_BYTES = 8 * 1024 * 1024
 AA_CACHE_BYTES = 8 * 1024 * 1024
 AA_SHOWN = 8  # top-scoring models shown per maker
-CLAUDE_USAGE_FILE = "claude-usage.json"  # written by the user's status line, see docs/consultants.md
+CLAUDE_USAGE_FILE = "claude-usage.json"  # written by the user's status line
 CLAUDE_USAGE_BYTES = 65536  # a larger saved usage file isn't read
 CLAUDE_USAGE_STALE = 30 * 60  # status line data older than this is flagged as old
 CLAUDE_WINDOWS = (("five_hour", 5 * 60 * 60), ("seven_day", 7 * 24 * 60 * 60))
@@ -10861,7 +10859,7 @@ SPARE_DAYS = 3
 SPARE_PCT = 60
 # The highest effort a kind's pick runs at: checks that need less than a first review.
 EFFORT_CEILINGS = {"quick-check": "low", "re-check": "medium"}
-# The model card nouez ships (sources and dates in docs/consultants.md, "How nouez picks a model"): each
+# The model card nouez ships, drawn from published benchmarks: each
 # kind's picks in groups, in rank order. Each connector registers its own rows (`picks`), each with its
 # group and its place in the kind's table; kind_picks lists them as (provider, model, effort, why, group,
 # place); model None means the provider's default.
@@ -12034,19 +12032,39 @@ def week_of(ts):
     return (day - datetime.timedelta(days=day.weekday())).isoformat()
 
 
-def new_lines(path, entry):
-    """Complete lines added to a file since entry["offset"], advancing it."""
+SCAN_CHUNK = 1 << 24  # bytes new_lines reads at a time
+
+
+def new_lines(path, entry, marks):
+    """The complete lines added to a file since entry["offset"] that contain one of `marks` (bytes),
+    advancing the offset past every complete line, those without a mark too. The file is read in
+    large chunks and searched for the marks rather than line by line: transcripts run to gigabytes,
+    and most of their lines hold none."""
     size = os.path.getsize(path)
     offset = entry.get("offset", 0)
     if size == offset:
         return
+    find = re.compile(b"|".join(re.escape(m) for m in marks)).search
+    buf = bytearray()
     with open(path, "rb") as f:
         f.seek(offset)
-        for line in f:
-            if not line.endswith(b"\n"):
-                break  # still being written: read it next time
-            offset += len(line)
-            yield line
+        while True:
+            chunk = f.read(SCAN_CHUNK)
+            if not chunk:
+                break
+            buf += chunk
+            end = buf.rfind(b"\n", len(buf) - len(chunk)) + 1  # (only the new bytes can hold one) after that: a line not read to its end yet, or still being written
+            at = 0
+            while True:
+                hit = find(buf, at, end)
+                if not hit:
+                    break
+                start = buf.rfind(b"\n", 0, hit.start()) + 1
+                stop = buf.index(b"\n", hit.start()) + 1
+                yield bytes(buf[start:stop])
+                at = stop
+            offset += end
+            del buf[:end]
     entry["offset"] = offset
 
 
@@ -12063,8 +12081,8 @@ def scan_claude_file(path, entry, owners=None):
     keys = entry.get("keys", "").split()
     seen = set(keys)
     in_subagent = f"{os.sep}subagents{os.sep}" in path or "/subagents/" in path
-    for line in new_lines(path, entry):
-        if b'"assistant"' not in line or b'"usage"' not in line:
+    for line in new_lines(path, entry, (b'"usage"',)):
+        if b'"assistant"' not in line:
             continue
         try:
             o = json.loads(line)
@@ -20893,7 +20911,7 @@ def remove_old_approvals():
 
 
 def tidy():
-    """Delete what nouez keeps past its time (docs/how-it-works.md, Files): saved replies and diffs, the turn
+    """Delete what nouez keeps past its time: saved replies and diffs, the turn
     files of long-stopped consultants (each connected connector's `prune`), old usage logs, 0.32's
     approvals.json and the score file nouez kept until 0.37.2. Run when a server starts."""
     prunes = [CONNECTOR_OPS[p]["prune"] for p in CONSULTANT_PROVIDERS if p in CONNECTOR_OPS and "prune" in CONNECTOR_OPS[p]]
