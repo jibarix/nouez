@@ -35,8 +35,8 @@ import base64
 import codecs
 import contextlib
 import collections
-import csv
 import datetime
+import functools
 import glob
 import hashlib
 import hmac
@@ -72,7 +72,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.37.2"
+SERVER_VERSION = "0.37.6"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -190,9 +190,13 @@ LOCK_SECONDS = 15  # how long a send or stop waits for another nouez server's to
 def is_link(path):
     """Whether path is a symbolic link, or on Windows a junction."""
     try:
-        st = os.lstat(path)
+        return st_link(os.lstat(path))
     except OSError:
         return False
+
+
+def st_link(st):
+    """is_link from the path's os.lstat."""
     tags = (getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C), getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003))
     return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in tags
 
@@ -1179,7 +1183,9 @@ def with_disk_look(client, threads, root=None, eligible=None):
 def repo_consultants(client, cwd):
     root = repo_root(cwd)
     # The disk look also runs when the index holds only a neighbouring folder's consultant (outside git).
-    threads = with_disk_look(client, load_consultants(client, root=root), root, lambda t: same_project(t, cwd))
+    # Likewise when it holds only extras, which are never reused.
+    threads = with_disk_look(client, load_consultants(client, root=root), root,
+                             lambda t: same_project(t, cwd) and not is_extra("codex", t))
     return root, [t for t in threads if in_repo(t, root)]
 
 
@@ -1778,8 +1784,44 @@ def codex_quota_groups(now, reading, scan):
                  "usage not known: the daemon didn't answer and no recent session reports it" if "scanned" in scan
                  else "usage not known: the daemon didn't answer and its session files aren't read yet")
         groups.append({"title": title if entries else "Codex", "entries": entries, "note": note, "short": short,
-                       "empty": empty, "badge": "Codex"})
+                       "empty": empty, "badge": "Codex",
+                       "extra": lambda width, one_line: reset_rows(  # only from the daemon: a saved file's is old
+                           codex_live.get("rateLimitResetCredits") if isinstance(codex_live, dict) else None,
+                           now, width, one_line)})
     return groups
+
+
+def reset_rows(resets, now, width, one_line):
+    """The free full resets Codex reports, for the status screen: how many, and when those it dates
+    expire, as many dates as fit `width`, the others counted. [] for none. One listed as available
+    whose date has passed expired since the reading, so it leaves Codex's count too. Only shown: the
+    count that routing uses is codex_budget's."""
+
+    def day(t):
+        try:
+            return time.strftime("%b %d", time.localtime(t))
+        except (OSError, OverflowError, ValueError):  # no date Windows or Python can show
+            return None
+    if not isinstance(resets, dict):
+        return []
+    credits = resets.get("credits") if isinstance(resets.get("credits"), list) else []
+    listed = [number(c.get("expiresAt")) for c in credits if isinstance(c, dict) and c.get("status") == "available"]
+    left = [t for t in listed if t is None or t > now]
+    reported = whole(resets.get("availableCount")) and resets["availableCount"] or 0
+    count = max(reported - (len(listed) - len(left)), len(left))
+    if count <= 0:
+        return []
+    head = f"{count} free full reset{'s' if count != 1 else ''}"
+    dates = [d for d in map(day, sorted(t for t in left if t is not None)) if d]
+    if not dates:
+        return [head]
+    lead = (f"{len(dates)} " if len(dates) < count else "") + ("expires " if len(dates) == 1 else "expire ")
+    lead = f"{head}, {lead}" if one_line else lead
+    for shown in range(len(dates), 0, -1):
+        more = len(dates) - shown
+        text = lead + ", ".join(dates[:shown]) + (f", +{more} more" if more else "")
+        if len(text) <= width or shown == 1:
+            return [text] if one_line else [head, text]
 
 
 def reset_expiries(resets, now):
@@ -2359,56 +2401,42 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
              # Codex's rows of the model card for each kind, each (its group, its place in the kind's table, model,
              # effort, why): see kind_picks.
              picks={
-                 "quick-check": ((2, 1, "gpt-6.2-astra", "low", "the strongest Codex model, at a quick check's level"),
-                                 (3, 3, "gpt-6.2-sol", "low", "used when Astra isn't offered")),
-                 "re-check": ((1, 1, "gpt-6.2-astra", "medium", "checking named fixes needs less than a first review"),
-                              (3, 3, "gpt-6.2-sol", "medium", "used when Astra isn't offered")),
-                 "review": ((1, 0, "gpt-6.2-astra", "high", "the strongest Codex model; it runs git and the tests itself"),
-                            (2, 3, "gpt-6.2-sol", "high", "used when Astra isn't offered")),
-                 "bug-hunt": ((1, 0, "gpt-6.2-astra", "high", "the strongest Codex model; it can run the failing test"),
-                              (2, 1, "gpt-6.2-sol", "high", "used when Astra isn't offered")),
-                 "plan-critique": ((3, 2, "gpt-6.2-astra", "high",
-                                    "ask it about premises outright: it pushes back less often; BullshitBench measured at max, sent at high"),),
-                 "research": ((1, 0, "gpt-6.2-astra", "high", "the strongest Codex model, with web search and page reading"),),
-                 # Code as text that Claude Code checks and applies, so it stays the only writer (#26).
-                 "draft": ((1, 1, "gpt-6.2-astra", "high", "the strongest Codex model; it can read the code and run the tests; FrontierCode measured at max, sent at high"),
-                           (1, 3, "gpt-6.2-sol", "high", "used when Astra isn't offered; FrontierCode measured at max, sent at high")),
-                 "fact-check": ((2, 2, "gpt-6.2-astra", "high", "it knows the most, but guesses more often when it doesn't; AA-Omniscience measured at max, sent at high"),),
+                 "quick-check": ((2, 1, 'gpt-6.2-astra', 'low', "the strongest Codex model, at a quick check's level"),
+                                 (3, 3, 'gpt-6.2-sol', 'low', "used when Astra isn't offered")),
+                 "re-check": ((1, 1, 'gpt-6.2-astra', 'medium', 'checking named fixes needs less than a first review'),
+                              (3, 3, 'gpt-6.2-sol', 'medium', "used when Astra isn't offered")),
+                 "review": ((1, 0, 'gpt-6.2-astra', 'high', 'the strongest Codex model; it runs git and the tests itself'),
+                            (2, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
+                 "bug-hunt": ((1, 0, 'gpt-6.2-astra', 'high', 'the strongest Codex model; it can run the failing test'),
+                              (2, 1, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
+                 "draft": ((1, 1, 'gpt-6.2-astra', 'high', 'the strongest Codex model; it can read the code and run the tests; measured at max, sent at high'),
+                           (2, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered; measured at max, sent at high")),
+                 "fact-check": ((2, 2, 'gpt-6.2-astra', 'high', "it knows the most, but guesses more often when it doesn't; measured at max, sent at high"),),
+                 "research": ((1, 0, 'gpt-6.2-astra', 'high', 'the strongest Codex model, with web search and page reading'),),
+                 "plan-critique": ((1, 1, 'gpt-6.2-astra', 'high', 'ask it about premises outright: it pushes back less often; measured at max, sent at high'),),
                  "other": ((1, 0, None, None, "the provider's default model"),),
              },
-             # Its models' rows of the card for each topic and task, {name: {model: (group, place in its table,
-             # the effort it was measured at)}}: see measure_groups.
+             # Its models' rows of the card for each topic and task, {name: {model: (group, the effort it was
+             # measured at)}}: see measure_groups. Groups only, never a score.
              measures={
-                 "finance": {"gpt-6.2-astra": (2, 2, "max", 60.9), "gpt-6.2-sol": (4, 5, "max", 57.2)},
-                 "legal": {"gpt-6.2-astra": (2, 2, "max", 58.7), "gpt-6.2-sol": (3, 5, "max", 55)},
-                 "medical": {"gpt-6.2-astra": (2, 2, "max", 57), "gpt-6.2-sol": (3, 5, "max", 53.3)},
-                 "economics": {"gpt-6.2-astra": (1, 1, "max", 61.1), "gpt-6.2-sol": (3, 4, "max", 57.4)},
-                 "strategy": {"gpt-6.2-astra": (1, 1, "max", 63.3), "gpt-6.2-sol": (2, 4, "max", 59.4)},
-                 "engineering": {"gpt-6.2-astra": (1, 1, "max", 66.6), "gpt-6.2-sol": (2, 4, "max", 61.2)},
-                 "terminal": {"gpt-6.2-astra": (1, 1, "max"), "gpt-6.2-sol": (2, 4, "max")},
-                 "long-pdf": {"gpt-6.2-sol": (1, 0, "max"), "gpt-6.2-astra": (1, 1, "max")},
-                 "analysis": {"gpt-6.2-astra": (1, 0, "max"), "gpt-6.2-sol": (3, 3, "max")},
-                 "workflows": {"gpt-6.2-astra": (2, 2, "max"), "gpt-6.2-sol": (3, 5, "max")},
-                 "code": {"gpt-6.2-astra": (1, 1, "max"), "gpt-6.2-sol": (1, 2, "max")},
-                 "hard-reasoning": {"gpt-6.2-astra": (1, 0, "max"), "gpt-6.2-sol": (3, 4, "max")},
-                 "medical-records": {"gpt-6.2-astra": (2, 1, "max"), "gpt-6.2-sol": (3, 2, "max")},
-                 "science-terminal": {"gpt-6.2-astra": (1, 0, "max"), "gpt-6.2-sol": (3, 2, "max")},
-                 "physics": {"gpt-6.2-astra": (1, 0, "max"), "gpt-6.2-sol": (4, 4, "max")},
-                 "legal-drafting": {"gpt-6.2-astra": (1, 0, "max"), "gpt-6.2-sol": (2, 1, "max")},
-                 "knowledge-work": {"gpt-6.2-astra": (3, 3, "max"), "gpt-6.2-sol": (4, 4, "max")},
-                 "codebase-questions": {"gpt-6.2-astra": (2, 1, "max")},
-             },
-             # Its models' BullshitBench rates in each domain, {domain: {(model, effort): % clear pushback}}, from
-             # the card (v2, 2026-11-22): shown for a plan-critique, never used to pick (see premise_rates).
-             premise={
-                 "finance": {("gpt-6.2-astra", "max"): 53, ("gpt-6.2-astra", "low"): 53, ("gpt-6.2-sol", "max"): 40,
-                             ("gpt-6.2-sol", "low"): 47},
-                 "legal": {("gpt-6.2-astra", "max"): 40, ("gpt-6.2-astra", "low"): 33, ("gpt-6.2-sol", "max"): 27,
-                           ("gpt-6.2-sol", "low"): 27},
-                 "medical": {("gpt-6.2-astra", "max"): 73, ("gpt-6.2-astra", "low"): 67, ("gpt-6.2-sol", "max"): 60,
-                             ("gpt-6.2-sol", "low"): 67},
-                 "physics": {("gpt-6.2-astra", "max"): 87, ("gpt-6.2-astra", "low"): 80, ("gpt-6.2-sol", "max"): 73,
-                             ("gpt-6.2-sol", "low"): 87},
+                 "finance": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "strategy": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "legal": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "medical": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "engineering": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "economics": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "terminal": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "long-pdf": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (1, 'max')},
+                 "analysis": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "workflows": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "code": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "hard-reasoning": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "medical-records": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "science-terminal": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "physics": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "legal-drafting": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "knowledge-work": {'gpt-6.2-astra': (3, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "codebase-questions": {'gpt-6.2-astra': (4, 'max'), 'gpt-6.2-sol': (5, 'max')},
              },
              # Its own processes on the sessions page, its lines of NouezStatus's usage, and its consultants, which
              # are live sessions: listed over what its status_usage left open, each one's row made from the session.
@@ -2805,40 +2833,84 @@ def note_agy_turn_end(turn_id, model, ok, error, ended, now=None):
         return False
 
 
-_agy_noted = {}  # (consultant, turn) -> the .jsonl's (mtime, size) when nothing more was left to note from it
+# (consultant, turn) -> (its .jsonl's stamp, its (model, ok, error) or None when it says nothing, the
+# agy_basis all of that was kept under, or None)
+_agy_noted = {}
+_agy_owners = {}  # consultant -> (its consultant.json's stamp, the record's (id, turns_removed, stopped))
+
+
+def agy_basis():
+    """What keeping a turn's outcome rests on: the quota-hits file as it is, and what this process
+    can name a quota group from (the groups read, their models, `agy models`' names)."""
+    try:
+        marks = file_stamp(os.lstat(agy_hits_path()))
+    except OSError:
+        marks = None
+    live = agy_cached_usage()
+    return marks, agy_reported_names(live), agy_members(live), agy_model_names()
+
+
+def agy_turns_left(cid, now):
+    """The turn outputs of a consultant whose marks could still hold, or [] when it was stopped
+    before any could, its turns were removed, or it isn't a plain folder with its own record. The
+    record is read again only when its file changed."""
+    path = os.path.join(agy_root(), cid, "consultant.json")
+
+    def nothing(owner, removed, stopped):
+        return owner != cid or removed or (number(stopped) or now) <= now - AGY_OK_SECONDS
+    try:
+        if is_link(os.path.dirname(path)):  # not looked into
+            return []
+        stamp = file_stamp(os.lstat(path))
+        known = _agy_owners.get(cid)
+        if known and known[0] == stamp and nothing(*known[1]):
+            return []  # before its folders are checked: nothing in them is read
+        checked_folder(agy_root(), cid, "turns")
+    except OSError:
+        return []
+    if not known or known[0] != stamp:
+        rec = read_json_file(path)
+        if not rec:
+            return []
+        known = _agy_owners[cid] = (stamp, (rec.get("id"), rec.get("turns_removed"), rec.get("stopped")))
+    if nothing(*known[1]):
+        return []
+    return agy_turn_outputs(cid, now - AGY_OK_SECONDS)
 
 
 def reconcile_agy_quota(now=None):
     """Pass each ended turn of nouez's Antigravity consultants, stopped ones too, to note_agy_turn_end,
     so a pick reads what the turns say about the quota from agy's own files, not from whichever turns
     someone happened to read or show: reading a turn to show it changes nothing. A turn file is read
-    again only when it changed, or when what it said couldn't all be kept yet (no reading to name its
-    group, or the write failed); turns, and consultants stopped, before any mark could still hold
-    (AGY_OK_SECONDS) are skipped unread. agy_budget calls it after the usage reading, agy_refresh_marks
-    and the status screen's Antigravity card before reading the marks."""
+    again only when it changed or its model couldn't be read; what it said is passed again when it
+    couldn't be written, or when the kept marks or what names a group (agy_basis) changed. Turns, and
+    consultants stopped, before any mark could still hold (AGY_OK_SECONDS) are skipped unread.
+    agy_budget calls it after the usage reading, agy_refresh_marks and the status screen's
+    Antigravity card before reading the marks."""
     now = now or time.time()
-    live = agy_cached_usage()
-    # Whether a group can be named for a turn as note_agy_turn_end does: a reading, and for one that
-    # lists its groups' models, `agy models`' names too.
-    named = agy_reported_names(live) is not None and (not agy_members(live) or bool(agy_model_names()))
-    for rec in consultant_records(include_stopped=True, root=agy_root()):
-        cid = rec.get("id")
-        if (not isinstance(cid, str) or rec.get("turns_removed")
-                or (number(rec.get("stopped")) or now) <= now - AGY_OK_SECONDS):
-            continue
-        for tid, st in agy_turn_outputs(cid):
+    basis = agy_basis()
+    try:
+        cids = [name for name in os.listdir(checked_folder(agy_root())) if FULL_ID.fullmatch(name)]
+    except OSError:
+        cids = []
+    for cid in cids:
+        for tid, st in agy_turns_left(cid, now):
             try:
-                mtime, stamp = st.st_mtime, (st.st_mtime_ns, st.st_size)  # a write in the same tick grows it
-                if _agy_noted.get((cid, tid)) == stamp or mtime <= now - AGY_OK_SECONDS:
+                mtime, stamp = st.st_mtime, file_stamp(st)  # a write in the same tick grows it
+                seen, outcome, kept = _agy_noted.get((cid, tid)) or (None, None, None)
+                if seen != stamp:
+                    model, result = agy_turn_outcome(cid, tid)
+                    outcome = None  # no result yet: nothing to keep until the file changes
+                    if result:
+                        ok = result.get("status") == "SUCCESS"
+                        if not (ok and result.get("finished_reason") == "print_timeout"):  # cut off at nouez's limit
+                            if not model:
+                                continue  # its record couldn't be read: the next pass tries again
+                            outcome = (model, ok, result.get("error"))
+                elif outcome is None or kept == basis:
                     continue
-                model, result = agy_turn_outcome(cid, tid)
-                done = True  # no result yet: nothing to keep until the file changes
-                if result:
-                    ok = result.get("status") == "SUCCESS"
-                    if not (ok and result.get("finished_reason") == "print_timeout"):  # cut off at nouez's limit
-                        done = note_agy_turn_end(tid, model, ok, result.get("error"), mtime, now) and named
-                if done:
-                    _agy_noted[(cid, tid)] = stamp
+                done = outcome is None or note_agy_turn_end(tid, *outcome, mtime, now)
+                _agy_noted[(cid, tid)] = (stamp, outcome, basis if done else None)
             except Exception as e:  # what a turn says about its quota is a convenience
                 log("quota hit:", repr(e))
 
@@ -3271,22 +3343,26 @@ def agy_model_id(current, model=None, effort=None, known=None):
     return candidates[0]
 
 
-def agy_turn_outputs(cid):
-    """The consultant's turns agy has written output for, as (turn id, the output file's os.stat), from
-    the folder agy_start_turn writes; a link there is refused (REVIEW.md item 13)."""
+def agy_turn_outputs(cid, since=0):
+    """The consultant's turns agy has written output for, after `since`, as (turn id, the output file's
+    os.stat), from the folder agy_start_turn writes; a link there is refused (REVIEW.md item 13)."""
     folder = os.path.join(consultant_folder(cid, agy_root()), "turns")
     try:
-        names = os.listdir(folder)
+        with os.scandir(folder) as listed:
+            entries = list(listed)
     except OSError:
         return []
     found = []
-    for name in names:
-        path = os.path.join(folder, name)
-        if name.endswith(".jsonl") and FULL_ID.fullmatch(name[:-6]) and regular_file(path):
-            try:
-                found.append((name[:-6], os.stat(path)))
-            except OSError:
-                pass
+    for entry in entries:
+        name = entry.name
+        try:
+            if (name.endswith(".jsonl") and FULL_ID.fullmatch(name[:-6])
+                    and entry.stat(follow_symlinks=False).st_mtime > since):
+                st = os.lstat(entry.path)  # the listing's own has no file id on Windows (file_stamp)
+                if stat.S_ISREG(st.st_mode) and not st_link(st):
+                    found.append((name[:-6], st))
+        except OSError:
+            pass
     return found
 
 
@@ -3969,71 +4045,47 @@ register_ops("antigravity", rank=1, find=lambda *a, **k: agy_resolve(*a, **k),
              # model, effort, why): see kind_picks. No bug-hunt: a bug hunt needs the failing test run, which an
              # Antigravity consultant can't do.
              picks={
-                 "quick-check": ((1, 0, "gemini-4-carbon", "low", "the strongest model at a quick check's level"),
-                                 (2, 2, "gemini-4-neon", "low", "used when Carbon isn't offered"),
-                                 (4, 4, "claude-opus-5-5", "low", "on Google's Claude and GPT quota, not Claude Code's")),
-                 "re-check": ((1, 0, "gemini-4-carbon", "medium", "checking named fixes needs less than a first review"),
-                              (2, 2, "gemini-4-neon", "medium", "used when Carbon isn't offered")),
-                 "review": ((1, 1, "gemini-4-carbon", "high", "revision=true puts the diff in the message"),
-                            (1, 2, "gemini-4-neon", "high", "revision=true puts the diff in the message")),
-                 "plan-critique": ((1, 0, "gemini-4-neon", "xhigh",
-                                    "at xhigh it says a premise is wrong often, and scores high overall"),
-                                   (2, 1, "gemini-4-hydrogen", "xhigh",
-                                    "it says a premise is wrong most often, but scores lower overall")),
-                 # Antigravity searches the web but can't open a page (agy has no page tool headless), so for
-                 # research that needs a page's text suggestion_lines names a pick that can.
-                 "research": ((1, 1, "gemini-4-neon", "xhigh", "Gemini 4 Neon at its top level; it can't open a page"),
-                              (2, 2, "gemini-4-carbon", "high", "used when Neon isn't offered"),
-                              (3, 3, "claude-opus-5-5", "high", "on Google's Claude and GPT quota, not Claude Code's")),
-                 # Code as text that Claude Code checks and applies, so it stays the only writer (#26).
-                 "draft": ((1, 0, "claude-opus-5-5", "high", "on Google's Claude and GPT quota, not Claude Code's; FrontierCode "
-                                                                "measured at max, sent at high"),
-                           (1, 2, "gemini-4-neon", "high", "Gemini 4 Neon, on Google's Gemini quota; FrontierCode measured at xhigh, sent at high")),
-                 "fact-check": ((1, 0, "gemini-4-carbon", "high", "when it doesn't know, it says so more often than most"),
-                                (1, 1, "gemini-4-neon", "high", "when it doesn't know, it says so more often than most; "
-                                                                 "AA-Omniscience measured at xhigh, sent at high"),
-                                (2, 3, "claude-opus-5-5", "high", "on Google's Claude and GPT quota, not Claude Code's; "
-                                                                 "AA-Omniscience measured at max, sent at high")),
+                 "quick-check": ((1, 0, 'gemini-4-carbon', 'low', "the strongest model at a quick check's level"),
+                                 (2, 2, 'gemini-4-neon', 'low', "used when Carbon isn't offered"),
+                                 (4, 4, 'claude-opus-5-5', 'low', "on Google's Claude and GPT quota, not Claude Code's")),
+                 "re-check": ((1, 0, 'gemini-4-carbon', 'medium', 'checking named fixes needs less than a first review'),
+                              (2, 2, 'gemini-4-neon', 'medium', "used when Carbon isn't offered")),
+                 "review": ((1, 1, 'gemini-4-carbon', 'high', 'revision=true puts the diff in the message'),
+                            (1, 2, 'gemini-4-neon', 'high', 'revision=true puts the diff in the message')),
+                 "draft": ((1, 0, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high"),
+                           (2, 2, 'gemini-4-neon', 'high', "Gemini 4 Neon, on Google's Gemini quota; measured at xhigh, sent at high")),
+                 "fact-check": ((1, 0, 'gemini-4-neon', 'high', "when it doesn't know, it says so more often than most; measured at xhigh, sent at high"),
+                                (1, 1, 'gemini-4-carbon', 'high', "when it doesn't know, it says so more often than most"),
+                                (2, 3, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high")),
+                 "research": ((1, 1, 'gemini-4-carbon', 'high', 'in the same research group as Neon'),
+                              (1, 2, 'gemini-4-neon', 'xhigh', "Gemini 4 Neon at its top level; it can't open a page"),
+                              (2, 3, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's")),
+                 "plan-critique": ((1, 0, 'gemini-4-neon', 'xhigh', 'it says a premise is wrong often'),
+                                   (2, 2, 'gemini-4-hydrogen', 'xhigh', 'it says a premise is wrong most often, but is weaker overall')),
                  "other": ((1, 1, None, None, "the provider's default model"),),
              },
-             # Its models' rows of the card for each topic and task, {name: {model: (group, place in its table,
-             # the effort it was measured at)}}: see measure_groups.
+             # Its models' rows of the card for each topic and task, {name: {model: (group, the effort it was
+             # measured at)}}: see measure_groups. Groups only, never a score.
              measures={
-                 "finance": {"gemini-4-neon": (1, 0, "xhigh", 65.1), "gemini-4-carbon": (2, 1, "high", 62.6), "claude-opus-5-5": (3, 3, "max", 59.4), "gemini-4-hydrogen": (3, 4, "xhigh", 58.1), "claude-sonnet-5-5": (4, 6, "max", 55.8)},
-                 "legal": {"gemini-4-neon": (1, 0, "xhigh", 63.8), "gemini-4-carbon": (1, 1, "high", 62), "claude-opus-5-5": (2, 3, "max", 58), "gemini-4-hydrogen": (2, 4, "xhigh", 56.7), "claude-sonnet-5-5": (4, 6, "max", 52.2)},
-                 "medical": {"gemini-4-neon": (1, 0, "xhigh", 60.1), "claude-opus-5-5": (2, 1, "max", 57.9), "gemini-4-carbon": (2, 3, "high", 56.8), "claude-sonnet-5-5": (3, 4, "max", 54.2), "gemini-4-hydrogen": (3, 6, "xhigh", 53.3)},
-                 "economics": {"gemini-4-neon": (1, 0, "xhigh", 61.9), "claude-opus-5-5": (1, 2, "max", 60.3), "gemini-4-carbon": (2, 3, "high", 59.6), "gemini-4-hydrogen": (4, 5, "xhigh", 55), "claude-sonnet-5-5": (4, 6, "max", 54.1)},
-                 "strategy": {"gemini-4-neon": (1, 0, "xhigh", 63.8), "claude-opus-5-5": (2, 2, "max", 61.4), "gemini-4-carbon": (2, 3, "high", 60.9), "claude-sonnet-5-5": (3, 5, "max", 58.1), "gemini-4-hydrogen": (3, 6, "xhigh", 57.7)},
-                 "engineering": {"gemini-4-neon": (1, 0, "xhigh", 66.8), "gemini-4-carbon": (1, 2, "high", 65.3), "claude-opus-5-5": (1, 3, "max", 65.3), "gemini-4-hydrogen": (2, 5, "xhigh", 60.1), "claude-sonnet-5-5": (3, 6, "max", 58.5)},
-                 "terminal": {"gemini-4-carbon": (1, 0, "high"), "gemini-4-neon": (1, 2, "xhigh"), "claude-sonnet-5-5": (1, 3, "max"), "claude-opus-5-5": (2, 5, "max"), "gemini-4-hydrogen": (3, 6, "xhigh")},
-                 "long-pdf": {"gemini-4-carbon": (1, 2, "high"), "gemini-4-neon": (1, 3, "xhigh"), "gemini-4-hydrogen": (2, 4, "xhigh"), "claude-opus-5-5": (2, 5, "max"), "claude-sonnet-5-5": (2, 6, "max")},
-                 "analysis": {"claude-sonnet-5-5": (2, 1, "max"), "claude-opus-5-5": (2, 2, "max")},
-                 "workflows": {"gemini-4-neon": (1, 0, "xhigh"), "gemini-4-carbon": (1, 1, "high"), "gemini-4-hydrogen": (2, 3, "xhigh"), "claude-sonnet-5-5": (3, 4, "max"), "claude-opus-5-5": (4, 6, "max")},
-                 "code": {"claude-opus-5-5": (1, 0, "max"), "gemini-4-neon": (1, 3, "xhigh"), "claude-sonnet-5-5": (2, 4, "max"), "gemini-4-carbon": (2, 5, "high"), "gemini-4-hydrogen": (3, 6, "xhigh")},
-                 "hard-reasoning": {"gemini-4-neon": (1, 1, "xhigh"), "gemini-4-carbon": (2, 2, "high"), "claude-opus-5-5": (2, 3, "max"), "gemini-4-hydrogen": (4, 5, "xhigh"), "claude-sonnet-5-5": (5, 6, "max")},
-                 "medical-records": {"claude-sonnet-5-5": (1, 0, "max"), "gemini-4-neon": (4, 3, "xhigh"), "claude-opus-5-5": (5, 4, "max"), "gemini-4-hydrogen": (6, 5, "xhigh"), "gemini-4-carbon": (6, 6, "high")},
-                 "multi-document": {"claude-opus-5-5": (1, 0, "max"), "claude-sonnet-5-5": (1, 1, "max"), "gemini-4-carbon": (2, 2, "high")},
-                 "science-terminal": {"gemini-4-neon": (2, 1, "xhigh"), "gemini-4-carbon": (4, 3, "high"), "claude-opus-5-5": (5, 4, "max"), "claude-sonnet-5-5": (6, 5, "max"), "gemini-4-hydrogen": (7, 6, "xhigh")},
-                 "physics": {"gemini-4-carbon": (2, 1, "high"), "claude-opus-5-5": (2, 2, "max"), "gemini-4-hydrogen": (3, 3, "xhigh"), "gemini-4-neon": (4, 5, "xhigh"), "claude-sonnet-5-5": (5, 6, "max")},
-                 "legal-drafting": {"claude-opus-5-5": (3, 2, "max"), "claude-sonnet-5-5": (3, 3, "max")},
-                 "knowledge-work": {"claude-sonnet-5-5": (1, 0, "max"), "claude-opus-5-5": (1, 1, "max"), "gemini-4-neon": (2, 2, "xhigh"), "gemini-4-carbon": (4, 5, "high"), "gemini-4-hydrogen": (5, 6, "xhigh")},
-                 "codebase-questions": {"gemini-4-neon": (1, 0, "xhigh")},
-             },
-             # Its models' BullshitBench rates in each domain, {domain: {(model, effort): % clear pushback}}, from
-             # the card (v2, 2026-11-22): shown for a plan-critique, never used to pick (see premise_rates).
-             premise={
-                 "finance": {("gemini-4-hydrogen", "xhigh"): 100, ("gemini-4-hydrogen", "low"): 67,
-                             ("gemini-4-neon", "xhigh"): 80, ("gemini-4-neon", "low"): 67,
-                             ("gemini-4-carbon", "high"): 80, ("gemini-4-carbon", "low"): 47},
-                 "legal": {("gemini-4-hydrogen", "xhigh"): 93, ("gemini-4-hydrogen", "low"): 53,
-                           ("gemini-4-neon", "xhigh"): 87, ("gemini-4-neon", "low"): 73,
-                           ("gemini-4-carbon", "high"): 73, ("gemini-4-carbon", "low"): 47},
-                 "medical": {("gemini-4-hydrogen", "xhigh"): 100, ("gemini-4-hydrogen", "low"): 93,
-                             ("gemini-4-neon", "xhigh"): 93, ("gemini-4-neon", "low"): 80,
-                             ("gemini-4-carbon", "high"): 73, ("gemini-4-carbon", "low"): 87},
-                 "physics": {("gemini-4-hydrogen", "xhigh"): 100, ("gemini-4-hydrogen", "low"): 73,
-                             ("gemini-4-neon", "xhigh"): 100, ("gemini-4-neon", "low"): 87,
-                             ("gemini-4-carbon", "high"): 73, ("gemini-4-carbon", "low"): 80},
+                 "finance": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'claude-opus-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
+                 "strategy": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
+                 "legal": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
+                 "medical": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
+                 "engineering": {'claude-opus-5-5': (1, 'max'), 'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max')},
+                 "economics": {'claude-opus-5-5': (1, 'max'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (4, 'max'), 'gemini-4-hydrogen': (4, 'xhigh')},
+                 "terminal": {'claude-sonnet-5-5': (1, 'max'), 'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
+                 "long-pdf": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'claude-sonnet-5-5': (2, 'max'), 'gemini-4-hydrogen': (2, 'xhigh')},
+                 "analysis": {'claude-opus-5-5': (2, 'max'), 'claude-sonnet-5-5': (2, 'max')},
+                 "workflows": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max'), 'claude-opus-5-5': (4, 'max')},
+                 "code": {'claude-opus-5-5': (1, 'max'), 'gemini-4-neon': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-hydrogen': (4, 'xhigh')},
+                 "hard-reasoning": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (4, 'xhigh'), 'claude-sonnet-5-5': (5, 'max')},
+                 "medical-records": {'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (4, 'xhigh'), 'claude-opus-5-5': (5, 'max'), 'gemini-4-carbon': (6, 'high'), 'gemini-4-hydrogen': (6, 'xhigh')},
+                 "multi-document": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max')},
+                 "science-terminal": {'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'claude-opus-5-5': (5, 'max'), 'claude-sonnet-5-5': (6, 'max'), 'gemini-4-hydrogen': (7, 'xhigh')},
+                 "physics": {'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh'), 'gemini-4-neon': (4, 'xhigh'), 'claude-sonnet-5-5': (5, 'max')},
+                 "legal-drafting": {'claude-opus-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-neon': (3, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
+                 "knowledge-work": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'gemini-4-hydrogen': (5, 'xhigh')},
+                 "codebase-questions": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh')},
              },
              # Its own processes on the sessions page, and its lines of NouezStatus's usage.
              processes=lambda procs: agy_processes(procs),
@@ -4980,12 +5032,18 @@ REPLY_FILE = re.compile(r"reply-[0-9A-Za-z_-]+\.md|\.reply-[0-9A-Za-z_]+\.tmp") 
 def plain_folder(path):
     """Whether path is a folder itself: not a link, nor on Windows a junction or another reparse
     point, which islink doesn't see."""
+    return folder_state(path) == "plain"
+
+
+def folder_state(path):
+    """plain_folder's answer as "plain" or "other", or "missing" when nothing can be seen there, from
+    one look at it."""
     try:
         st = os.lstat(path)
-    except OSError:
-        return False
+    except (OSError, ValueError):
+        return "missing"
     reparse = getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and not reparse
+    return "plain" if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and not reparse else "other"
 
 
 def checked_folder(root, *parts, create=False):
@@ -5000,7 +5058,7 @@ def checked_folder(root, *parts, create=False):
         if create and part and not os.path.lexists(path):
             with contextlib.suppress(FileExistsError):  # another server made it meanwhile: checked below
                 os.mkdir(path, 0o700)
-        if os.path.lexists(path) and not plain_folder(path):  # checked before anything is made inside
+        if folder_state(path) == "other":  # checked before anything is made inside
             raise OSError(f"{path} isn't a plain folder")
     return path
 
@@ -5079,7 +5137,7 @@ def check_own_fd(fd, path, place):
     (no link) and, with `place` (own_place's), still inside nouez's cache folder: on Windows by the
     handle's own path, elsewhere by checking the folders again."""
     opened, named = os.fstat(fd), os.lstat(path)
-    if (not stat.S_ISREG(opened.st_mode) or is_link(path)
+    if (not stat.S_ISREG(opened.st_mode) or st_link(named)
             or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)):
         raise OSError(f"{path} isn't a plain file")
     if place and os.name == "nt":
@@ -5104,12 +5162,19 @@ class WhereUnknown(OSError):
     reads as "not there", so a view that reads nouez's own files can say so rather than show none."""
 
 
+@functools.lru_cache(maxsize=1)
+def path_kernel32():
+    """Windows: the library final_path and folder_path call, loaded once: each file nouez reads of its own needs both."""
+    import ctypes
+    return ctypes.WinDLL("kernel32", use_last_error=True)
+
+
 def final_path(handle, what):
     """Windows: the path of the open `handle` as the system resolves it (links, junctions and short
     names followed). WhereUnknown when it can't be told."""
     import ctypes
     from ctypes import wintypes
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k = path_kernel32()
     k.GetFinalPathNameByHandleW.restype = wintypes.DWORD
     k.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
     buf = ctypes.create_unicode_buffer(32768)
@@ -5129,7 +5194,7 @@ def folder_path(folder):
     """Windows: the path of `folder` as the system resolves it, read through a handle on the folder."""
     import ctypes
     from ctypes import wintypes
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k = path_kernel32()
     k.CreateFileW.restype = wintypes.HANDLE
     k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
                               wintypes.DWORD, wintypes.HANDLE]
@@ -5530,22 +5595,20 @@ def web_opener():
     return urllib.request.build_opener(SameSiteRedirect)
 
 
-def fetch_json(url, headers, timeout, limit, raw=False):
-    """GET `url` and return its JSON, or with raw=True its bytes. The only way nouez makes a web
+def fetch_json(url, headers, timeout, limit):
+    """GET `url` and return its JSON. The only way nouez makes a web
     request itself, to the URLs SECURITY.md lists (verify.py static checks this): with nouez's name
     and version as the client, the `headers` given, and no redirect to another site. An answer over
-    `limit` bytes is refused, not cut short. BullshitBench's leaderboard is the one file under
-    BSB_DATA_URL it reaches: a path its manifest names, of the form BSB_CSV_PATH."""
+    `limit` bytes is refused, not cut short."""
     base = url.split("?", 1)[0]
-    if base not in (RELEASES_URL, AA_MODELS_URL, BSB_MANIFEST_URL) and not (
-            base == url and base.startswith(BSB_DATA_URL) and BSB_CSV_PATH.fullmatch(base[len(BSB_DATA_URL):])):
+    if base not in (RELEASES_URL, AA_MODELS_URL):
         raise OSError(f"nouez makes no web request to {url}")
     req = urllib.request.Request(url, headers={**headers, "User-Agent": f"nouez/{SERVER_VERSION}"})
     with web_opener().open(req, timeout=timeout) as r:
         data = r.read(limit + 1)
     if len(data) > limit:
         raise OSError(f"the answer from {base} is over {limit} bytes")
-    return data if raw else json.loads(data.decode("utf-8"))
+    return json.loads(data.decode("utf-8"))
 
 
 def fetch_latest_release():
@@ -8854,7 +8917,8 @@ def open_status_screen(args, cancel=None, progress=None):
         raise BridgeError("page must be " + " or ".join(TOP_PAGES) + ".")
     away = (" It shows only on the computer's screen: to tell a user who is away from it how their usage "
             f"stands, use {'NouezStatus' if dispatcher_gated() else 'ConsultantBudget'} instead. [c] and [s] "
-            "switch pages; they close it with q.")
+            "switch pages; they close it with q"
+            + (", or ask you to (CloseStatusScreen)." if dispatcher_gated() else ", or from the phone dispatcher."))
     with FileLock(os.path.join(nouez_cache_dir(), "status-open.lock"), 10,
                   "Another Claude Code session is opening the status screen; nothing was done. Try again in a moment."):
         written = write_status_command({"page": page, **({"days": days} if days is not None else {})})
@@ -8882,6 +8946,61 @@ def open_status_screen(args, cancel=None, progress=None):
                   "OpenStatusScreen again switches the screen if it has started; a second screen never "
                   "stays open (it hands the page to the first and closes).")
     return opened + away
+
+
+STATUS_CLOSE_SECONDS = 15  # for the screen to finish a redraw, quit and end what it runs
+
+
+def close_status_screen(args, cancel=None, progress=None):
+    """Ask the status screen open on the computer to quit, as its own q does, and say whether it did."""
+    if os.name != "nt":
+        raise BridgeError(WINDOWS_ONLY)
+    stuck = ("At the computer, q closes a screen that answers keys; Ctrl+C closes a window waiting after "
+             "its screen failed.")
+    unknown = f"nouez couldn't check whether a status screen is open, so whether one closed isn't known. {stuck}"
+    replaced = ("The status screen that was open closed, but another has opened on the computer since; that "
+                "one was left open.")
+    target = None  # the screen that was open when the close was asked for; one opened later is left open
+    for _ in range(5):  # while a screen is opening or closing
+        with FileLock(os.path.join(nouez_cache_dir(), "status-open.lock"), 10,
+                      "Another Claude Code session is opening the status screen; nothing was done. "
+                      "Try again in a moment."):
+            screen = (cache_json(status_screen_file(), 4096) or {}).get("id")
+            target = target or screen
+            written = write_status_command({"close": True}, only=target or "")
+        if written:
+            break
+        if written is False:
+            raise BridgeError(f"A status screen is open, but nouez couldn't ask it to close ({status_command_file()} "
+                              f"or {status_screen_file()} couldn't be used). {stuck}")
+        held = status_lock_held()
+        if held is None:
+            raise BridgeError(unknown)
+        if not held:
+            return "No status screen is open on the computer; nothing was closed."
+        now_open = (cache_json(status_screen_file(), 4096) or {}).get("id")
+        if target and now_open and now_open != target:
+            return replaced
+        time.sleep(0.2)
+    else:
+        raise BridgeError("The status screen was opening or closing; nothing was closed. Try again in a moment.")
+    # Waited for outside status-open.lock, so an OpenStatusScreen meanwhile can still keep it open.
+    deadline = time.monotonic() + STATUS_CLOSE_SECONDS
+    while True:
+        held = status_lock_held()
+        mark = cache_json(status_screen_file(), 4096) or {}
+        if held is False:
+            return "The status screen on the computer closed."
+        if held and mark.get("id", target) != target:
+            return replaced
+        command = cache_json(status_command_file(), 4096) or {}
+        if held and command.get("screen") == target and not command.get("close") and not mark.get("closing"):
+            return "A later request kept the status screen open; it wasn't closed."
+        if time.monotonic() >= deadline:
+            raise BridgeError(unknown if held is None else
+                              f"Asked the status screen to close, but after {STATUS_CLOSE_SECONDS} seconds it "
+                              f"was still open, so whether it will close isn't known. {stuck}")
+        time.sleep(0.1)
 
 
 def close_claude_session(args, cancel=None, progress=None):
@@ -9953,16 +10072,6 @@ AA_TIMEOUT = 10  # seconds per page
 AA_PAGE_BYTES = 8 * 1024 * 1024
 AA_CACHE_BYTES = 8 * 1024 * 1024
 AA_SHOWN = 8  # top-scoring models shown per maker
-# BullshitBench v2 (plan-critique picks): how often a model says a premise is wrong. Its manifest
-# names the leaderboard CSV by a path under BSB_DATA_URL, with the file's length and SHA-256.
-BSB_MANIFEST_URL = "https://petergpt.github.io/bullshit-benchmark/data/v2/latest/manifest.json"
-BSB_DATA_URL = "https://petergpt.github.io/bullshit-benchmark/data/v2/latest/"
-BSB_CSV_PATH = re.compile(r"metadata/[0-9a-f]{64}-leaderboard\.csv")  # the one file nouez takes from there
-BSB_PAGE = "https://petergpt.github.io/bullshit-benchmark/"  # credited where the scores are shown
-BSB_MANIFEST_BYTES = 1024 * 1024  # 77 KB when written
-BSB_CSV_BYTES = 1024 * 1024  # 25 KB when written
-BSB_COLUMNS = ("model", "green_rate")  # the leaderboard columns nouez reads ("reasoning" too, when there)
-BSB_CACHE_FILE = "bsb-scores.json"
 CLAUDE_USAGE_FILE = "claude-usage.json"  # written by the user's status line, see docs/consultants.md
 CLAUDE_USAGE_BYTES = 65536  # a larger saved usage file isn't read
 CLAUDE_USAGE_STALE = 30 * 60  # status line data older than this is flagged as old
@@ -10322,62 +10431,6 @@ def aa_scores(now, refresh=False, env=None, path=None, fetch=None):
     return save_scores(path, {"fetched": now, "version": version, "models": models}, read_aa_cache), None
 
 
-def bsb_row(row):
-    """One leaderboard row as {"key", "effort", "green"}: "vendor/model@reasoning=xhigh"
-    is key "model", effort "xhigh". Raises BridgeError on a rate outside 0 to 1."""
-    model = str(row.get("model") or "")[:120]
-    name, _, extra = model.split("/", 1)[-1].partition("@")
-    effort = extra.split("=", 1)[1] if extra.startswith("reasoning=") else str(row.get("reasoning") or "")
-    effort = effort.strip().lower()
-    try:
-        green = float(row.get("green_rate"))
-    except (TypeError, ValueError):
-        raise BridgeError("BullshitBench's leaderboard has a green rate that isn't a number") from None
-    if not 0 <= green <= 1:
-        raise BridgeError("BullshitBench's leaderboard has a green rate outside 0 to 1")
-    return {"key": score_key(name), "effort": effort[:40] or None, "green": green}
-
-
-def fetch_bsb():
-    """BullshitBench v2's latest leaderboard rows (bsb_row). The manifest at BSB_MANIFEST_URL names
-    the CSV by a path under BSB_DATA_URL (BSB_CSV_PATH, never an address of its own) with its length
-    and SHA-256: the bytes must match both, the header have BSB_COLUMNS and every rate be 0 to 1.
-    No key or other header of the user's is sent."""
-    manifest = fetch_json(BSB_MANIFEST_URL, {"Accept": "application/json"}, AA_TIMEOUT, BSB_MANIFEST_BYTES)
-    files = manifest.get("files") if isinstance(manifest, dict) else None
-    entry = files.get("leaderboard.csv") if isinstance(files, dict) else None
-    entry = entry if isinstance(entry, dict) else {}
-    path, size, digest = entry.get("path"), entry.get("bytes"), entry.get("sha256")
-    if not (isinstance(path, str) and BSB_CSV_PATH.fullmatch(path) and isinstance(size, int)
-            and not isinstance(size, bool) and 0 < size <= BSB_CSV_BYTES
-            and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
-        raise BridgeError("BullshitBench's manifest names no leaderboard nouez can fetch")
-    data = fetch_json(BSB_DATA_URL + path, {"Accept": "text/csv"}, AA_TIMEOUT, BSB_CSV_BYTES, raw=True)
-    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-        raise BridgeError("BullshitBench's leaderboard doesn't match its manifest")
-    try:
-        reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
-        if not set(BSB_COLUMNS) <= set(reader.fieldnames or ()):
-            raise BridgeError("BullshitBench's leaderboard lacks the columns nouez reads")
-        rows = [bsb_row(r) for r in reader]
-    except (UnicodeDecodeError, csv.Error):
-        raise BridgeError("BullshitBench's leaderboard isn't a CSV file nouez can read") from None
-    if not rows:
-        raise BridgeError("BullshitBench's leaderboard lists no models")
-    return rows
-
-
-def read_bsb_cache(path):
-    """The saved BullshitBench rows, or {} if there are none or the file isn't readable."""
-    cache = cache_json(path, 2 * BSB_CSV_BYTES)
-    if cache is None:
-        return {}
-    rows = cache.get("rows")
-    cache["rows"] = [r for r in rows if isinstance(r, dict) and isinstance(r.get("key"), str)
-                     and number(r.get("green")) is not None] if isinstance(rows, list) else []
-    return cache
-
-
 def scores_due(cache, now, refresh):
     """Whether saved scores are fetched again: a week old, or on refresh past an hour; not within
     AA_RETRY_SECONDS of a failed fetch unless on refresh."""
@@ -10387,48 +10440,9 @@ def scores_due(cache, now, refresh):
     return due and (refresh or now - failed >= AA_RETRY_SECONDS)
 
 
-def bsb_scores(now, refresh=False, path=None, fetch=None):
-    """(cache, note): the saved BullshitBench rows, fetched again as aa_scores fetches its list (a
-    week old, or on refresh past an hour; AA_RETRY_SECONDS after a failure), with no key. A fetch
-    that fails a check keeps the old rows."""
-    path = path or os.path.join(nouez_cache_dir(), BSB_CACHE_FILE)
-    fetch = fetch or fetch_bsb
-    cache = read_bsb_cache(path)
-    if not scores_due(cache, now, refresh):
-        return cache, None
-    try:
-        rows = fetch()
-    except Exception as e:  # offline, or a file that fails a check: keep the old rows
-        cache["failed"] = now
-        cache = save_scores(path, cache, read_bsb_cache)
-        return cache, (f"BullshitBench couldn't be read ({e if isinstance(e, BridgeError) else type(e).__name__}); "
-                       "plan-critique picks use the last fetch, if any")
-    return save_scores(path, {"fetched": now, "rows": rows}, read_bsb_cache), None
-
-
-def bsb_lines(cache, note, now):
-    """ConsultantBudget's line on the BullshitBench scores plan-critique picks use, with its credit."""
-    lines = []
-    if cache.get("rows"):
-        fetched = number(cache.get("fetched"))
-        lines.append("Plan-critique scores: BullshitBench v2 green rate (how often a model says a premise is wrong)"
-                     f"{f', fetched {span_text(now - fetched)} ago' if fetched else ''}. "
-                     f"Source: BullshitBench ({BSB_PAGE}); credit it when you show these.")
-    if note:
-        lines.append(f"Plan-critique scores: {note}.")
-    return lines
-
-
-def consultant_scores(now, refresh=False):
-    """((Artificial Analysis cache, note), (BullshitBench cache, note)), each fetched again when
-    due: ConsultantBudget's, outside any send's lock; a send's pick only reads the saved files."""
-    return aa_scores(now, refresh), bsb_scores(now, refresh)
-
-
-def score_caches():
-    """(Artificial Analysis cache, BullshitBench cache) as saved, read only."""
-    folder = nouez_cache_dir()
-    return read_aa_cache(os.path.join(folder, "aa-models.json")), read_bsb_cache(os.path.join(folder, BSB_CACHE_FILE))
+def saved_scores():
+    """The Artificial Analysis cache as saved, read only: what a send's pick uses."""
+    return read_aa_cache(os.path.join(nouez_cache_dir(), "aa-models.json"))
 
 
 def score_key(name):
@@ -10452,18 +10466,6 @@ def aa_index(cache):
             continue
         key = (score_key(got.group(1)), effort or None)
         found[key] = max(index, found.get(key, index))
-    return found
-
-
-def bsb_index(cache):
-    """{(model key, effort or None): green rate as a percentage} from the saved BullshitBench rows; a
-    row with a setting nouez doesn't know as an effort level scores nothing."""
-    found = {}
-    for r in (cache or {}).get("rows") or ():
-        if r.get("effort") not in (None, *EFFORT_ORDER):
-            continue
-        key, green = (r["key"], r.get("effort")), 100 * number(r["green"])
-        found[key] = max(green, found.get(key, green))
     return found
 
 
@@ -10516,7 +10518,7 @@ EFFORT_CEILINGS = {"quick-check": "low", "re-check": "medium"}
 # place); model None means the provider's default.
 CONSULT_PICK_KINDS = ("quick-check", "re-check", "review", "bug-hunt", "plan-critique", "research", "draft",
                       "fact-check", "other")
-# What a consultation may also name, to re-rank its kind's picks by the measured scores on it: a topic
+# What a consultation may also name, to re-rank its kind's picks by the card's groups on it: a topic
 # and a task. Each connector registers its models' groups on each (`measures`).
 PICK_TOPICS = ("finance", "legal", "medical", "economics", "strategy", "engineering")
 PICK_TASKS = ("terminal", "long-pdf", "analysis", "workflows", "code", "hard-reasoning", "medical-records",
@@ -10538,22 +10540,10 @@ def kind_picks(kind):
 
 
 def measure_groups(name):
-    """{model: (group, place, the effort it was measured at)} for a topic or task, over every registered
+    """{model: (group, the effort it was measured at)} for a topic or task, over every registered
     connector's `measures`."""
     return {model: row for entry in CONNECTOR_OPS.values()
             for model, row in ((entry.get("measures") or {}).get(name) or {}).items()}
-
-
-# The topics and tasks BullshitBench has a domain for, each with its number of questions; its rates there
-# are shown for a plan-critique, never used to pick (too few questions).
-PREMISE_DOMAINS = {"finance": 15, "legal": 15, "medical": 15, "physics": 15}
-
-
-def premise_rates(domain):
-    """{(model, effort): BullshitBench's rate in `domain`} over every registered connector's `premise`,
-    each model's efforts in the order its connector lists them."""
-    return {key: rate for entry in CONNECTOR_OPS.values()
-            for key, rate in ((entry.get("premise") or {}).get(domain) or {}).items()}
 
 
 def pick_focus(args):
@@ -10766,7 +10756,7 @@ def unused_soon(st, windows, now):
 
 
 def score_of(board, model, effort):
-    """A model and effort's score on `board` (aa_index or bsb_index), or None: the score for that
+    """A model and effort's score on `board` (aa_index), or None: the score for that
     effort level; for a model with no levels (effort None), the one the source gives it without a level."""
     return board.get((score_key(model or ""), effort))
 
@@ -10845,8 +10835,8 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
     `state` maps each reader id to the usage its connector gathered (missing or
     None: not installed); `provider` keeps the pick within that one, as a send's consultant;
     `revision`: the message carries the work's diff, so, as for the independent kinds, never a
-    Claude model; `scores`: (Artificial Analysis cache, BullshitBench cache), the saved ones when None,
-    which rank only listed models not on the card; `family`: a model family the user named, keeping
+    Claude model; `scores`: the Artificial Analysis cache, the saved one when None, whose
+    scores rank only listed models not on the card (as listed for a plan-critique); `family`: a model family the user named, keeping
     the models whose id starts with it; `credits`: whether a window used up with credits left counts
     (default: only with a `provider`, which the user or the consultant named; quota_usage); `focus`:
     the (topic, task) the consultation names (pick_focus).
@@ -10860,9 +10850,7 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
     order listed."""
     independent = independent_work(kind, revision)
     kind = kind if kind in CONSULT_PICK_KINDS else "other"
-    on_bsb = kind == "plan-critique"
-    aa, bsb = (scores if scores is not None else score_caches()) if kind != "other" else ({}, {})
-    board = {} if kind == "other" else bsb_index(bsb) if on_bsb else aa_index(aa)
+    board = {} if kind in ("other", "plan-critique") else aa_index(scores if scores is not None else saved_scores())
     rank = {e: i for i, e in enumerate(EFFORT_ORDER)}
     credits_ok = provider is not None if credits is None else credits
     options, out, named, offered, card_out = [], [], [], [], False
@@ -10895,7 +10883,7 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
                            + (f" ({banked:g} free full reset(s) available; only the user decides to use one)"
                               if banked else ""))
                 continue
-            if c["group"] is not None:  # an eligible card pick: a measure that ranks must have scored it
+            if c["group"] is not None:  # an eligible card pick: a measure that ranks must cover it
                 named.append(c["card"])
             options.append({**c, "provider": name, "notes": ([c["note"]] if c["note"] else [])
                             + CONNECTOR_OPS[name]["pick_notes"](model),
@@ -10925,11 +10913,11 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
         if not missing:
             measure = name
             break
-        skipped.append(f"{name} not used: it has no score for {and_list(missing)}")
+        skipped.append(f"{name} not used: the card doesn't rank {and_list(missing)} on it")
     table = measure_groups(measure) if measure else {}
     for o in options:
         if measure and o["group"] is not None:  # the measure's group; a tie left keeps the kind's order
-            o["group"], _, o["measured"] = table[o["card"]][:3]
+            o["group"], o["measured"] = table[o["card"]]
     tiers = {"room": 0, "unknown": 1, "forecast": 2}
 
     def key(o):
@@ -10943,12 +10931,12 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
     best = ordered[0]
     why = []
     if best["group"] is None:
-        source = "BullshitBench's green rate" if on_bsb else "the Artificial Analysis Intelligence Index"
         why.append(f"{best['model']}, which {PROVIDER_TITLES[best['provider']]} lists, isn't on the card, and "
                    + ("every card pick ranks after it for its usage"
                       if any(o["group"] is not None for o in options)
                       else "no card pick has room" if card_out else "no card pick is offered")
-                   + (f"; {best['score']:.0f} on {source}" if best["score"] is not None else ""))
+                   + (f"; {best['score']:.0f} on the Artificial Analysis Intelligence Index"
+                      if best["score"] is not None else ""))
     else:
         if kind != "other":
             why.append(f"{measure} group {best['group']} of the card, among the {kind} picks" if measure
@@ -10970,32 +10958,9 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
     info = []  # shown on lines of their own, never used to pick
     if kind in FIXED_KINDS and kind != "other":  # its groups stay; the named topic or task is shown
         for name in [n for n in reversed(focus or ()) if n]:
-            table = measure_groups(name)
-            if name in PICK_TOPICS:  # the card's subject scores, for each card pick offered
-                shown = [f"{o['model']} {table[o['model']][3]:g} (measured at {table[o['model']][2]})"
-                         for o in ordered if len(table.get(o["model"]) or ()) > 3]
-                info.append(f"{name}, Artificial Analysis subject score (doesn't re-rank a {kind}): "
-                            + (", ".join(shown) if shown else "no score for the picks offered"))
-            else:
-                row = table.get(best.get("card"))
-                info.append(f"{name} doesn't re-rank a {kind}" + (f"; on it, {best['card']} is in group {row[0]}"
-                                                                   if row else ""))
-    if on_bsb:  # BullshitBench's rate in a domain the topic or task names: shown, never used to pick
-        for domain in [n for n in (focus or ()) if n in PREMISE_DOMAINS]:
-            rates = premise_rates(domain)
-            shown = []
-            for o in ordered:
-                if o["group"] is None:
-                    continue
-                at = o["effort"] if (o["model"], o["effort"]) in rates else \
-                    next((e for m, e in rates if m == o["model"]), None)
-                if at is not None:
-                    shown.append(f"{o['model']} {rates[(o['model'], at)]:.0f}%"
-                                 + (f" (measured at {at})" if at != o["effort"] else ""))
-            if shown:
-                info.append(f"BullshitBench, {domain} (information, not used to pick; "
-                           f"{PREMISE_DOMAINS[domain]} questions, so one moves a rate by "
-                           f"{100 / PREMISE_DOMAINS[domain]:.1f} points): " + ", ".join(shown))
+            row = measure_groups(name).get(best.get("card"))
+            info.append(f"{name} doesn't re-rank a {kind}" + (f"; on it, {best['card']} is in group {row[0]}"
+                                                              if row else ""))
     # A better group passed over for its usage: the first such pick, and why.
     passed = next((o for o in ordered if o["group"] is not None and (best["group"] is None
                                                                   or o["group"] < best["group"])), None)
@@ -11208,7 +11173,7 @@ def consultant_budget(args, cancel=None, progress=None):
             out += lines
     check_cancel(cancel)
     # The scores the picks use, fetched again here when due, never at a send.
-    (cache, note), (board, board_note) = consultant_scores(now, flag(args, "refresh"))
+    cache, note = aa_scores(now, flag(args, "refresh"))
     # With a kind, only what to do: the suggestion and the notes. The windows and the scores on request.
     brief = kind is not None and not flag(args, "details") and not flag(args, "refresh")
     if brief:
@@ -11216,13 +11181,13 @@ def consultant_budget(args, cancel=None, progress=None):
         warning += [a for p in readers for a in [CONNECTOR_OPS[p]["alert"](state.get(p), now)] if a]
         out = head + warning + ([""] if warning else [])
     else:
-        out += aa_lines(cache, note, now) + bsb_lines(board, board_note, now)
+        out += aa_lines(cache, note, now)
     if only:
         state = {p: v for p, v in state.items() if p == only}
     out += ([""] if out[-1] else []) + suggestion_lines(kind, state, now, only, flag(args, "revision"),
-                                                         (cache, board), family, focus)
+                                                         cache, family, focus)
     if brief:
-        out.append("  details=true shows each subscription's windows, the models and the benchmark scores.")
+        out.append("  details=true shows each subscription's windows, the models and any saved scores.")
     if kind is None and not only:
         closing = written()
         out += [""] + closing if closing else []
@@ -11311,7 +11276,8 @@ def rotated_usage_logs(path):
 def regular_file(path):
     """Whether path is a file itself: not a link or a junction, a folder or a pipe."""
     try:
-        return stat.S_ISREG(os.lstat(path).st_mode) and not is_link(path)
+        st = os.lstat(path)
+        return stat.S_ISREG(st.st_mode) and not st_link(st)
     except OSError:
         return False
 
@@ -11834,14 +11800,20 @@ def weekly_tokens(state):
     return weeks
 
 
-def json_lines(path, keep, errors="strict", loud=False):
+def json_lines(path, keep, errors="strict", loud=False, cache=None):
     """The objects on a JSON-lines file's lines that `keep` accepts. A line that isn't JSON, such as a
     half-written last one, is skipped, and so is a file that can't be read, except that with `loud`
     WhereUnknown is raised. Each line is decoded on its own, so with errors="strict" a line that isn't
-    UTF-8 is skipped and the next one still read."""
+    UTF-8 is skipped and the next one still read. With `cache`, a dict the caller keeps ({path: (the
+    file's stamp, its objects)}, for one `keep` and `errors`), a file read to its end is opened and
+    checked each time but read again only when it changed."""
     found = []
     try:
         with open_own_file(path) as f:  # nouez's own files only: the usage log and the turns' output
+            stamp = file_stamp(os.fstat(f.fileno())) if cache is not None else None
+            known = cache.get(path) if cache is not None else None
+            if known and known[0] == stamp:
+                return list(known[1])
             for line in f:
                 try:
                     e = json.loads(line.decode("utf-8", errors))
@@ -11849,25 +11821,32 @@ def json_lines(path, keep, errors="strict", loud=False):
                     continue
                 if isinstance(e, dict) and keep(e):
                     found.append(e)
+        if cache is not None:
+            cache[path] = stamp, tuple(found)  # taken before the read: a line added during it is read next time
     except OSError as e:
         if loud and isinstance(e, WhereUnknown):
             raise
     return found
 
 
-def read_usage_log(path=None, loud=False):
+def read_usage_log(path=None, loud=False, cache=None):
     """The usage log's events, oldest first, with the files it was rotated into (named with their
-    date, beside it); lines that can't be read are skipped. `loud`: as json_lines."""
+    date, beside it); lines that can't be read are skipped. `loud`: as json_lines, and `cache`, which the
+    status screen keeps (no server does: it would hold the log in memory) and whose events no caller
+    may change; a file that is gone is dropped from it."""
     path = path or usage_log_file()
-    return [e for name in [*rotated_usage_logs(path), *[path][:regular_file(path)]]
-            for e in json_lines(name, lambda e: number(e.get("ts")) is not None, loud=loud)]
+    names = [*rotated_usage_logs(path), *[path][:regular_file(path)]]
+    for gone in set(cache or ()) - set(names):
+        cache.pop(gone, None)
+    return [e for name in names
+            for e in json_lines(name, lambda e: number(e.get("ts")) is not None, loud=loud, cache=cache)]
 
 
-def usage_log_shown():
+def usage_log_shown(cache=None):
     """The usage log's events for a view of them, and what to say instead when where its files are
     couldn't be told (WhereUnknown), so the view doesn't show an empty log; None when they were read."""
     try:
-        return read_usage_log(loud=True), None
+        return read_usage_log(loud=True, cache=cache), None
     except WhereUnknown as e:
         return [], f"The usage log couldn't be read ({e}), so its consultations aren't shown."
 
@@ -12121,7 +12100,8 @@ def compact_row(scr, label, state):
 def subscription_groups(now, live, scan, claude_path=None):
     """Each subscription as a dict: its title; its windows as (quota group, label, state), the group
     naming one of the subscription's own or ""; a note on where the numbers came from, long and
-    short; or why there are none; and "badge", its name in the top bar. Claude Code's from its status
+    short; or why there are none; "badge", its name in the top bar; and maybe "extra", more lines as
+    extra(width, one line or several). Claude Code's from its status
     line file, and each connected connector's own, as its `quota_groups` makes them from its reading
     in `live` ({connector id: its read_usage's reading}, None for one not there) and the transcript
     scan's state `scan`: a list, empty when it has nothing to show. A connector whose `quota_order` is
@@ -12148,12 +12128,13 @@ def subscription_groups(now, live, scan, claude_path=None):
     return groups + connectors(False)
 
 
-def group_rows(scr, now, group):
+def group_rows(scr, now, group, width=TOP_PANEL):
     """One subscription as full-width lines: a subscription with quota groups under a heading line,
-    with its groups' names; the others with their name on the first window."""
+    with its groups' names; the others with their name on the first window. `width`: the panel's."""
     title, entries = group["title"], group["entries"]
+    extra = [scr.dim(f"  {'':<16}{x}") for x in group["extra"](width - 22, True)] if group.get("extra") else []
     if not entries:
-        return [f"  {title:<16}" + scr.dim(group["empty"])]
+        return [f"  {title:<16}" + scr.dim(group["empty"])] + extra
     rows, header = [], any(sub for sub, _, _ in entries)
     if header:
         rows.append(f"  {title:<16}" + scr.dim(group["note"] or ""))
@@ -12166,14 +12147,15 @@ def group_rows(scr, now, group):
         owner = ""
     if group["note"] and not header:
         rows.append(scr.dim(f"  {'':<16}{group['note']}"))
-    return rows
+    return rows + extra
 
 
 def card_rows(scr, group, width=TOP_CARD - 4):
     """One subscription in a narrow card: its quota groups' names on their own lines, and its notes
     wrapped to the card."""
+    extra = [scr.dim(x) for x in group["extra"](width, False)] if group.get("extra") else []
     if not group["entries"]:
-        return [scr.dim(x) for x in textwrap.wrap(group["empty"], width)]
+        return [scr.dim(x) for x in textwrap.wrap(group["empty"], width)] + extra
     rows, last = [], None
     for sub, label, state in group["entries"]:
         if sub and sub != last:
@@ -12182,7 +12164,7 @@ def card_rows(scr, group, width=TOP_CARD - 4):
         rows.append(compact_row(scr, label, state))
     if group["short"]:
         rows += [scr.dim(x) for x in textwrap.wrap(group["short"], width)]
-    return rows
+    return rows + extra
 
 
 def badge(scr, group):
@@ -12218,9 +12200,16 @@ def read_json_file(path, limit=1024 * 1024, encoding="utf-8", loud=False):
     WhereUnknown is raised."""
     try:
         with io.TextIOWrapper(open_own_file(path), encoding=encoding) as f:
-            text = f.read() if limit is None else f.read(limit + 1)
-        if limit is not None and len(text) > limit:
-            return None
+            if limit is None:
+                text = f.read()
+            else:  # in pieces: read(n) sets aside n bytes first, and most of these files are small
+                parts, left = [], limit + 1
+                while left and (part := f.read(min(left, 8192))):
+                    parts.append(part)
+                    left -= len(part)
+                if not left:
+                    return None
+                text = "".join(parts)
         value = json.loads(text)
         return value if isinstance(value, dict) else None
     except (OSError, ValueError, RecursionError) as e:
@@ -12229,20 +12218,43 @@ def read_json_file(path, limit=1024 * 1024, encoding="utf-8", loud=False):
         return None
 
 
+def file_stamp(st):
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
+_stopped_records = {}  # a stopped consultant's consultant.json -> its file_stamp when read
+
+
 def consultant_records(include_stopped=False, *, root, loud=False):
     """Every consultant nouez started on this computer whose record is under `root` (a connector's
     root folder), newest first. With `loud`, WhereUnknown from a record is raised rather than the
-    consultant left out."""
+    consultant left out. Without `include_stopped`, a stopped one's record is read again only when its
+    file changed: most of them are stopped ones, and the status screen asks every few seconds."""
     found = []
     try:
         names = os.listdir(root)
     except OSError:
         return []
+    try:
+        plain = bool(checked_folder(root))
+    except OSError:
+        plain = False
     for cid in names:
         if not FULL_ID.fullmatch(cid):
             continue
-        rec = read_json_file(os.path.join(root, cid, "consultant.json"), loud=loud)
-        if rec and rec.get("id") == cid and (include_stopped or not rec.get("stopped")):
+        path = os.path.join(root, cid, "consultant.json")
+        try:  # a linked folder isn't looked into: read_json_file refuses it
+            stamp = None if not plain or is_link(os.path.join(root, cid)) else file_stamp(os.lstat(path))
+        except OSError:
+            stamp = None
+        if not include_stopped and stamp and _stopped_records.get(path) == stamp:
+            continue
+        rec = read_json_file(path, loud=loud)
+        if not rec or rec.get("id") != cid:
+            continue
+        if rec.get("stopped") and stamp:
+            _stopped_records[path] = stamp  # taken before the read: a change during it is read again
+        if include_stopped or not rec.get("stopped"):
             found.append(rec)
     return sorted(found, key=lambda r: r.get("created") or 0, reverse=True)
 
@@ -12748,18 +12760,26 @@ def consultant_group(cwd):
 
 def same_project(item, cwd):
     """Whether StartConsultant may reuse item from cwd: same git work tree, or outside git the same
-    exact folder, so a neighbour folder's consultant (its files, its history) is never handed over."""
-    return isinstance(item.get("cwd"), str) and bool(item["cwd"]) and consultant_group(item["cwd"]) == consultant_group(cwd)
+    exact folder, so a neighbour folder's consultant (its files, its history) is never handed over.
+    Not one whose folder is gone: a deleted worktree inside the project reads as the project itself."""
+    return (isinstance(item.get("cwd"), str) and bool(item["cwd"]) and os.path.isdir(item["cwd"])
+            and consultant_group(item["cwd"]) == consultant_group(cwd))
 
 
 def project_mains(provider, items):
     """The ids of each project's main consultant: the one StartConsultant reuses there. Outside git,
-    projects are exact folders."""
+    projects are exact folders. One used later whose folder is gone stays too, though it isn't
+    reused: its folder can come back (a drive plugged in again)."""
     groups = {}
     for item in items:
         if isinstance(item.get("cwd"), str) and item["cwd"]:
             groups.setdefault(consultant_group(item["cwd"]), []).append(item)
-    return {order[0]["id"] for group in groups.values() for order in [reuse_order(provider, group)] if order}
+    mains = set()
+    for group in groups.values():
+        order = reuse_order(provider, group)
+        live = next((i for i in order if os.path.isdir(i["cwd"])), None)
+        mains.update(i["id"] for i in (order[:1] + ([live] if live else [])))
+    return mains
 
 
 def turn_end(turn):
@@ -13143,7 +13163,7 @@ def bottom_bar(scr, width, scanning, view, busy=0):
         groups = ["[↑↓] select", "[PgUp PgDn Home End] scroll", "[c] usage", "[s] sessions", "[r] refresh",
                   "[?] help", "[q] quit"]
     elif view == "sessions":
-        groups = ["[s] usage", "[c] consultants", "[r] refresh", "[?] help", "[q] quit"]
+        groups = ["[↑↓ PgUp PgDn] scroll", "[s] usage", "[c] consultants", "[r] refresh", "[?] help", "[q] quit"]
     else:
         periods = "  ".join(f"[{k}] {'all' if v is None else f'{v}d'}" for k, v in TOP_PERIODS.items())
         working = f" ({busy} working)" if busy else ""
@@ -13200,7 +13220,8 @@ def help_rows(scr, width=TOP_PANEL):
                    "  [↑↓]   on that page, select a consultant; [PgUp] [PgDn] [Home] [End] scroll its turn",
                    *hanging("  [s]    ", "the sessions page: each Claude Code session's processes and their memory, the "
                             "phone dispatcher's, " + "".join(ops["sessions_note"] + ", " for _, ops in connected("sessions_note"))
-                            + "and nouez's processes outside them. [s] again comes back here.", width - 4),
+                            + "and nouez's processes outside them, sessions waiting for you first. [↑↓] [PgUp] [PgDn] "
+                            "[Home] [End] scroll it. [s] again comes back here.", width - 4),
                    "  [r]    read " + (f"{readers} usage and " if readers else "") + "the consultants again now",
                    "  [?]    this help; [?] or [Esc] goes back",
                    "  [q]    quit (Esc and Ctrl+C too)", ""] + notes_rows(scr, width)
@@ -13233,17 +13254,20 @@ def top_frame(scr, now, days, live, scan, events, scanning, width=100, height=No
                  + [bottom_bar(scr, width, scanning, view, busy)])
         lines = [fit(line, width) for line in lines]
         return lines[:max(0, height - 1)] + lines[-1:] if height and len(lines) > height else lines
+    top = top_bar(scr, data["groups"], days, now, width)  # the same in every layout tried
     weeks = range(TOP_WEEKS, 0, -1)
     levels = ([("full", TOP_WEEKS)] + [("compact", n) for n in weeks if n >= 3] + [("summary", n) for n in weeks if n >= 3]
               + [(level, n) for level in ("brief", "no consultations", "offload") for n in weeks])
     for level, last in levels:
-        lines = _top_frame(scr, now, days, data, scanning, width, level, last, view)
+        lines = _top_frame(scr, now, days, data, scanning, width, level, last, view, top)
         if not height or len(lines) <= height:
-            return lines
-    return lines[:max(0, height - 1)] + lines[-1:]  # a screen this short can only show a cut
+            break
+    else:
+        lines = lines[:max(0, height - 1)] + lines[-1:]  # a screen this short can only show a cut
+    return [fit(line, width) for line in lines]  # the layout chosen, not each one tried
 
 
-def _top_frame(scr, now, days, data, scanning, width, level, last, view):
+def _top_frame(scr, now, days, data, scanning, width, level, last, view, top):
     compact, everything = level != "full", data["everything"]
     consult = ([scr.paint(f"  {data['log_note']}", "33")] if data.get("log_note") else
                consultation_rows(scr, data["summary"], days, compact, level not in ("summary", "brief")))
@@ -13271,16 +13295,16 @@ def _top_frame(scr, now, days, data, scanning, width, level, last, view):
     else:
         notes_width = panel_width
         body = [] if level == "offload" else panel(
-            scr, heading(scr, "SUBSCRIPTIONS"), [r for g in data["groups"] for r in group_rows(scr, now, g)], notes_width)
+            scr, heading(scr, "SUBSCRIPTIONS"), [r for g in data["groups"] for r in group_rows(scr, now, g, notes_width)], notes_width)
         if level not in ("no consultations", "offload"):
             body += panel(scr, consult_title, consult, notes_width)
         body += panel(scr, offload_title, offload, notes_width)
     if view == "once":
         body += panel(scr, heading(scr, "NOTES"), notes_rows(scr, notes_width), notes_width)
-    lines = [top_bar(scr, data["groups"], days, now, width)] + body
+    lines = [top] + body
     if view != "once":
         lines.append(bottom_bar(scr, width, scanning, view, data["busy"]))
-    return [fit(line, width) for line in lines]
+    return lines
 
 
 # --- The consultations page --------------------------------------------------------
@@ -13398,14 +13422,15 @@ class ConsultationFeed:
     (`feed_open`), lists its sessions over it (`feed_list`) and reads a turn of theirs over it
     (`feed_turn`). The other connectors' consultants come from their records, each one's turn from
     its connector's `turn`. A source that can't be read is said under its title, and the others
-    still listed. on_change() is called after each read."""
+    still listed. on_change() is called after each read, not when there was nothing to read."""
 
     def __init__(self, on_change=lambda: None):
         self.guard, self.wake, self.stop = threading.Lock(), threading.Event(), threading.Event()
         self.clients = {}   # {connector id: its connection}
         self.starting = {}  # {connector id: its connection still opening}, for close() to end
         self.rows = self.turn = self.error = self.selected = self.read_for = None
-        self.shown, self.listed, self.on_change = False, None, on_change
+        self.shown, self.listed, self.on_change, self.homes = False, None, on_change, {}
+        self.log_read = {}  # read_usage_log's cache, the usage page's too
 
     def state(self):
         with self.guard:
@@ -13441,7 +13466,8 @@ class ConsultationFeed:
 
     def _guarded(self, read):
         try:
-            read()
+            if read() is False:
+                return
         except Exception as e:  # a bad file or reply mustn't end the page
             log("consultations page:", repr(e))
             with self.guard:
@@ -13517,7 +13543,7 @@ class ConsultationFeed:
     def _list(self):
         threads, latest, homes, lost, notes = {}, {}, {}, [], []
         details = self.shown
-        events = read_usage_log(loud=True) if details and not usage_log_off() else []  # _guarded shows WhereUnknown
+        events = read_usage_log(loud=True, cache=self.log_read) if details and not usage_log_off() else []  # _guarded shows WhereUnknown
         live = self._live()
         for pid in [p for p in {*self.clients, *self.starting} if p not in live]:
             self._drop(pid)  # its connector is no longer connected: nothing reads over it now
@@ -13539,12 +13565,11 @@ class ConsultationFeed:
             notes.append(f"{PROVIDER_TITLES[pid]}: {error}")
             lost.append(pid)
         rows = overview_rows(threads, records, events, latest, details)
-        for row in rows:
-            # Never a leftover's, whose turn files aren't opened; nor, while the page isn't shown, one whose
-            # connector may read the consultant's files for it (all but the live sessions').
-            row["command"] = ("" if row.get("leftover") else
-                              resume_command(row, homes.get(row["provider"]))
-                              if details or row["provider"] in live else "")
+        with self.guard:
+            selected, self.homes = self.selected, {**self.homes, **homes}  # a lost source's rows stay, and its home
+        for row in rows:  # the others' when selected (_read_turn)
+            if details and (row["provider"], row["id"]) == selected:
+                self._command(row)
         with self.guard:
             if lost:  # keep a lost source's consultants last seen rather than drop them for a moment
                 fresh = {(r["provider"], r["id"]) for r in rows}
@@ -13554,16 +13579,25 @@ class ConsultationFeed:
             self.error = "; ".join(notes) or None
             self.rows = rows
 
+    def _command(self, row):
+        """Read the row's command to open it, never a leftover's, whose turn files aren't opened."""
+        row["command"] = "" if row.get("leftover") else resume_command(row, self.homes.get(row["provider"]))
+
     def _read_turn(self, key):
         with self.guard:
             row = next((r for r in self.rows or [] if (r["provider"], r["id"]) == key), None)
             had = self.turn if self.turn and self.turn[0] == key else None
-        if row is None or row.get("leftover"):
+        if row is None:
             return
+        if "command" not in row:
+            self._command(row)
+            self.on_change()
+        if row.get("leftover"):
+            return False  # nothing read, nothing to draw
         stamp = (key, row["updated"], row["busy"])
         running = row["busy"] or (had and had[1] and had[1].get("status") == "inProgress")
         if had and not running and stamp == self.read_for:
-            return  # ended, and read since it did
+            return False  # ended, and read since it did: nothing to draw
         pid, live = row["provider"], self._live()
         if pid in live:  # a live session's turn, over its connector's own connection
             try:
@@ -13765,7 +13799,7 @@ def consultations_frame(scr, now, rows, turn, error, selected, scroll, width, he
     if len(folder) > room:  # keep the folder's end, which names the project
         folder = "…" + folder[len(folder) - max(1, room - 1):]
     lines += ["", ("  " + scr.bold(command) + scr.dim(where + folder))
-              if command else scr.dim("  No command to open it.")]
+              if command else scr.dim("  No command to open it." if "command" in row else "")]
     lines = lines[:height - 1]
     lines[len(lines):] = [""] * (height - 1 - len(lines))
     return [fit(line, width) for line in lines + [bottom]], scroll
@@ -13833,13 +13867,29 @@ def seq_of(command):
     return seq if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 else 0
 
 
-def write_status_command(command):
+def write_status_command(command, only=None):
     """Write a request for the open status screen, addressed to it by its id, and numbered after
     the one already in the file (the time when that is later; writers take turns, so no two get
     the same number). A request the screen hasn't applied yet is kept: the new one adds to it, and
-    an empty one (a bare `top`) writes nothing. Returns True when written (or nothing was asked),
-    None when no status screen is open, False when the screen's id or the file couldn't be read
-    or written; BridgeError if another writer kept the lock for 5 seconds."""
+    an empty one (a bare `top`) writes nothing. A request to close replaces one for a page, and any
+    later request, a bare `top` too, replaces one to close that the screen hasn't taken. Once it has
+    ("closing"), this waits for it to end. `only`: write for the screen with that id and no other.
+    Returns True when written (or nothing was asked), None when no status screen is open (or `only`'s
+    isn't the one), False when the screen's id or the file couldn't be read or written; BridgeError
+    if another writer kept the lock for 5 seconds or a closing screen didn't end."""
+    deadline = time.monotonic() + STATUS_CLOSE_SECONDS
+    while True:
+        written = _write_status_command(command, only)
+        if written != "closing":
+            return written
+        if command.get("close"):
+            return True  # asked already: the caller waits for it
+        if time.monotonic() >= deadline:
+            raise BridgeError("The status screen is closing and hasn't ended yet; try again in a moment.")
+        time.sleep(0.1)
+
+
+def _write_status_command(command, only):
     path = status_command_file()
     with status_requests_held(True):
         if not status_screen_open():
@@ -13848,11 +13898,16 @@ def write_status_command(command):
         screen = mark.get("id")
         if not isinstance(screen, str) or not screen:
             return False
-        if not command:
-            return True
+        if only is not None and screen != only:
+            return None
+        if mark.get("closing"):
+            return "closing"
         pending = cache_json(path, 4096) or {}
+        waiting = pending.get("screen") == screen and pending.get("seq") != mark.get("applied")
+        if not command and not (waiting and pending.get("close")):
+            return True
         kept = ({k: pending[k] for k in ("page", "days") if k in pending}
-                if pending.get("screen") == screen and pending.get("seq") != mark.get("applied") else {})
+                if waiting and not command.get("close") else {})
         return write_json_atomic(path, {**kept, **command, "screen": screen,
                                         "seq": max(time.time_ns(), seq_of(pending) + 1)})
 
@@ -13894,15 +13949,20 @@ def release_status_screen(lock):
             lock.__exit__(None, None, None)
 
 
-def status_screen_open():
-    """Whether a status screen holds the lock hold_status_screen takes."""
+def status_lock_held():
+    """Whether a status screen holds the lock hold_status_screen takes; None when that can't be told."""
     try:
         with FileLock(status_lock_file(), 0, ""):
             return False
     except BridgeError:
         return True
     except OSError:
-        return False
+        return None
+
+
+def status_screen_open():
+    """Whether a status screen is known to be open (status_lock_held)."""
+    return bool(status_lock_held())
 
 
 def switch_status_screen(argv):
@@ -14314,9 +14374,12 @@ def run_top(argv):
     mark = cache_json(screen_path, 4096) or {}
     if not me or mark.get("id") != me:
         me, mark = None, {}
+    if mark.get("closing"):  # started again after it had agreed to close
+        release_status_screen(holder)
+        return TOP_QUIT
     seen_command = {"stamp": None, "screen": me, "seq": mark.get("applied")}
 
-    def commands():  # OpenStatusScreen asking this screen, already open, for a page and period
+    def commands():  # a request for this screen, already open: a page and period, or to close
         while not stop.wait(0.5):
             stamp = source_stamp(command_path)
             if stamp == seen_command["stamp"]:
@@ -14338,6 +14401,20 @@ def run_top(argv):
         if mark.get("pid") is not None and mark.get("id") == me:
             write_json_atomic(screen_path, {**mark, "applied": seq})
 
+    def closes(command):
+        """Whether to quit for a request to close. Decided while no request can be written, and noted
+        ("closing"): a later one replaced it, or waits for this screen to end. None when it can't be
+        decided now."""
+        try:
+            with status_requests_held(True):
+                if (cache_json(command_path, 4096) or {}).get("seq") != command.get("seq"):
+                    return False  # replaced: the later request is on its way
+                mark = cache_json(screen_path, 4096) or {}
+                return mark.get("id") == me and bool(write_json_atomic(
+                    screen_path, {**mark, "applied": command.get("seq"), "closing": True})) or None
+        except (BridgeError, OSError):
+            return None
+
     scr = Screen(enable_ansi(), fancy_terminal())
     threading.Thread(target=background, daemon=True).start()
     feed_thread = threading.Thread(target=feed.run, daemon=True)
@@ -14357,6 +14434,7 @@ def run_top(argv):
     started = seen = since or LOADED_STAMP or source_stamp(source)
     reload, posix_tty, given, view, given_page = False, None, days, "screen", page
     selected, scroll = None, 0  # the consultant shown on the consultations page; lines scrolled up
+    down = 0  # lines the sessions page is scrolled down
     try:
         if os.name != "nt" and sys.stdin.isatty():
             import termios
@@ -14373,8 +14451,16 @@ def run_top(argv):
             with guard:
                 usage, scan, scanning = dict(shared["usage"]), shared["scan"], shared["scanning"]
                 command, shared["command"] = shared.get("command"), None
-            if isinstance(command, dict):
-                page = command.get("page") if command.get("page") in TOP_PAGES else page
+            if isinstance(command, dict) and command.get("close"):
+                close = closes(command)
+                if close:
+                    return TOP_QUIT
+                if close is None:  # tried again at the next draw, unless a later request came
+                    with guard:
+                        shared["command"] = shared["command"] or command
+            elif isinstance(command, dict):
+                if command.get("page") in TOP_PAGES:
+                    page, down = command["page"], 0  # a waiting session is at the top
                 asked = command.get("days")
                 if whole(asked) and asked in STATUS_DAYS:
                     days = asked or None
@@ -14383,9 +14469,9 @@ def run_top(argv):
             rows, turn, error = feed.state()
             if rows and not any((r["provider"], r["id"]) == selected for r in rows):
                 selected, scroll = (rows[0]["provider"], rows[0]["id"]), 0
-            on_page = page == "consultations" and view != "help"
+            on_page, on_sessions = (page == p and view != "help" for p in ("consultations", "sessions"))
             feed.show(selected, on_page)
-            sessions_feed.show(page == "sessions" and view != "help")
+            sessions_feed.show(on_sessions)
             busy = sum(1 for r in rows or [] if r["busy"])
             now = time.time()
             # One column short of the edge, so no line wraps on a console that wraps at the last one.
@@ -14395,13 +14481,13 @@ def run_top(argv):
                     scr, now, rows, turn, error, selected, scroll, size.columns - 1, size.lines,
                     fit(top_bar(scr, groups, days, now, size.columns - 1), size.columns - 1),
                     bottom_bar(scr, size.columns - 1, scanning, "consultations"))
-            elif page == "sessions" and view != "help":
+            elif on_sessions:
                 groups = subscription_groups(now, usage, scan)
-                lines = sessions_frame(scr, *sessions_feed.state(), size.columns - 1, size.lines,
-                                       fit(top_bar(scr, groups, days, now, size.columns - 1), size.columns - 1),
-                                       bottom_bar(scr, size.columns - 1, scanning, "sessions"))
+                lines, down = sessions_frame(scr, *sessions_feed.state(), size.columns - 1, size.lines,
+                                             fit(top_bar(scr, groups, days, now, size.columns - 1), size.columns - 1),
+                                             bottom_bar(scr, size.columns - 1, scanning, "sessions"), down)
             else:
-                events, log_note = usage_log_shown()
+                events, log_note = usage_log_shown(feed.log_read)
                 lines = top_frame(scr, now, days, usage, scan, events, scanning, size.columns - 1,
                                   size.lines, view, busy, log_note)[:size.lines]
             lines[-1:-1] = [""] * (size.lines - len(lines))  # the key bar on the bottom line
@@ -14418,7 +14504,7 @@ def run_top(argv):
             elif key in ("c", "C"):
                 page, view, scroll = "consultations" if page != "consultations" else "usage", "screen", 0
             elif key in ("s", "S"):
-                page, view = "sessions" if page != "sessions" else "usage", "screen"
+                page, view, down = "sessions" if page != "sessions" else "usage", "screen", 0
             elif key in ("r", "R"):  # read again in the background; the screen keeps answering keys
                 for again in refresh.values():
                     again.set()
@@ -14431,6 +14517,10 @@ def run_top(argv):
             elif on_page and key in ("pgup", "pgdn", "home", "end"):
                 step = max(1, size.lines // 2)
                 scroll = {"pgup": scroll + step, "pgdn": max(0, scroll - step), "home": 1 << 30, "end": 0}[key]
+            elif on_sessions and key in ("up", "down", "k", "j", "pgup", "pgdn", "home", "end"):
+                step = max(1, size.lines // 2)
+                down = {"up": down - 1, "k": down - 1, "down": down + 1, "j": down + 1, "pgup": down - step,
+                        "pgdn": down + step, "home": 0, "end": 1 << 30}[key]  # kept in range by sessions_frame
     except KeyboardInterrupt:
         return TOP_QUIT
     finally:
@@ -14456,6 +14546,7 @@ NOUEZ_COMMANDS = {"": "nouez mcp", "claude": "nouez wrapper", "wait": "nouez wai
                   "dispatcher": "nouez dispatcher", "doctor": "nouez doctor",
                   "settings": "nouez settings", "restore": "nouez restore", "statusline": "nouez status line",
                   "hook": "nouez hook"}
+SESSION_STATES = ("busy", "idle", "shell", "waiting")  # what Claude Code's registry says; "waiting": for the user
 SAFE_WORD = re.compile(r"[A-Za-z0-9._:/-]{1,40}")
 FILETIME_UNIX = 11644473600  # seconds from 1601, where process times count from, to 1970
 
@@ -14680,6 +14771,7 @@ def session_report(procs, sessions, dispatcher, own, now):
                     status=_printable(str(s.get("status") or "?"))[:20])
         if row:
             rows.append(row)
+    rows.sort(key=lambda r: r["status"] != "waiting")  # only once each process has its row
     if dispatcher:
         pid, since = dispatcher
         info = procs.get(pid) or {}
@@ -14733,12 +14825,18 @@ def sessions_rows(report):
     if report is None:
         return ["The sessions page reads Windows' processes, so it shows nothing on this system."]
     lines = []
+    states = [row["status"] for row in report["rows"] if row["kind"] == "session"]
+    waiting, unknown = states.count("waiting"), sum(1 for x in states if x not in SESSION_STATES)
+    if waiting or unknown:
+        lines.append(" ".join(([f"Waiting for you: {waiting}."] if waiting else [])
+                              + ([f"State not known: {unknown}."] if unknown else [])))
     for row in report["rows"]:
         size = bytes_text(row["memory"]) + (f" (+{row['unknown']} not read)" if row["unknown"] and row["memory"] else "")
         committed = f", committed {bytes_text(row['committed'])}" if row["committed"] else ""
         count = f"{row['processes']} process{'es' if row['processes'] != 1 else ''}"
         if row["kind"] == "session":
-            head = (f"{row['title']} ({row['status']})" + (f" · started: {row['settings']}" if row["settings"] else "")
+            state = "waiting for you" if row["status"] == "waiting" else row["status"]
+            head = (f"{row['title']} ({state})" + (f" · started: {row['settings']}" if row["settings"] else "")
                     + f" · {size}{committed} in {count} · {row['cwd']}")
         elif row["kind"] == "other":
             head = f"{row['title']}, outside every session, running {span_text(row['age'])} · {size} in {count}"
@@ -14808,21 +14906,26 @@ class SessionsFeed:
             thread.join(5)
 
 
-def sessions_frame(scr, report, error, width, height, top, bottom):
-    """The sessions page as lines, at most `height`."""
+def sessions_frame(scr, report, error, width, height, top, bottom, scroll=0):
+    """The sessions page as lines, at most `height`, scrolled `scroll` lines down; and the scroll that
+    was possible. What couldn't be read stays shown however far it is scrolled."""
     if report is None and error is None and os.name == "nt":
         body = ["Reading the processes…"]
     else:
-        body = ([error] if error else []) + sessions_rows(report)
+        body = sessions_rows(report)
+    notes = list((report or {}).get("notes") or ())
+    body = body[:len(body) - len(notes)] if notes else body
     note = "memory: each process tree's private working set"
-    lines = [top] + panel(scr, heading(scr, "SESSIONS", note), body, min(width, TOP_PANEL)) + [bottom]
-    lines = [fit(line, width) for line in lines]
-    if height and len(lines) > height:
-        shown = lines[:max(0, height - 2)]
-        more = fit(f" … {len(lines) - 1 - len(shown)} more line(s): make the window taller, or run "
-                   "`server.py top --once`", width)
-        return shown + [more] + lines[-1:]
-    return lines
+    room = max(1, height - 4 - len(notes) - bool(error))  # 4: the two bars and the panel's borders
+    scroll = max(0, min(scroll, len(body) - room))
+    if len(body) > room:
+        note = f"lines {scroll + 1}-{scroll + room} of {len(body)} · " + note
+    body = ([error] if error else []) + body[scroll:scroll + room] + notes
+    lines = [fit(line, width) for line in
+             [top] + panel(scr, heading(scr, "SESSIONS", note), body, min(width, TOP_PANEL)) + [bottom]]
+    if len(lines) > height:  # too short a window for even that
+        lines = lines[:max(0, height - 1)] + lines[-1:]
+    return lines, scroll
 
 
 def top_exit_code(days, given, page, given_page, legacy, supervisor_pages=None):
@@ -15792,7 +15895,8 @@ def tool_schemas():
                 + optional_text(persistent, " (", ")") + ". ") if reader else ""
     examples = wording("model_example", "; ")
     effort = wording("effort_name", " or ")
-    score_description = optional_text(and_list(aa_creators()), "Artificial Analysis Intelligence Index scores for ", " models and ")
+    score_description = optional_text(and_list(aa_creators()), "; and, with the user's key, Artificial Analysis Intelligence Index scores for ",
+                                      " models (fetched about weekly and kept; credit them when you show them)")
     subscriptions = and_list([ops["usage_before"] for _, ops in connected("usage_before")] + ["Claude Code's own"]
                              + [ops["usage_after"] for _, ops in connected("usage_after")])
     changes = and_list(["nouez's saved scores", "sign-in reading"] + [ops["usage_change"] for _, ops in connected("usage_change")])
@@ -15887,7 +15991,7 @@ def tool_schemas():
                 "model": {"type": "string", "maxLength": 200, "description": (optional_text(examples, "Model id for this message and later ones: ", ". Default: with neither model nor effort, nouez's pick for the kind (ConsultantBudget's suggestion, within this consultant's provider; for kind other, unchanged). Pass one only when the user asked for it" + ("; for another provider's suggestion, start a consultant on that provider." if blind else ".")) + optional_text(wording("message_model"), " ")).strip() or "Model id for the message."},
                 "effort": {"type": "string", "maxLength": 200, "description": (optional_text(effort[:1].upper() + effort[1:], after=" for this message and later ones, such as low, medium, high or xhigh; which levels exist depends on the model. Default: as for model. Pass one only when the user asked for it.") + optional_text(wording("message_effort"), " ")).strip() or "Reasoning effort for the message."},
                 "family": {"type": "string", "maxLength": 20, "description": " ".join(filter(None, (send_family, writer_family))) or NO_CONNECTOR},
-                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check and other, nouez then ranks the kind's picks by their measured scores on it."},
+                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check and other, nouez then ranks the kind's picks by the card's groups on it."},
                 "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, multi-document, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
                 "kind": {"type": "string", **({"enum": kinds} if kinds else {}), "description": "What kind of consultation this is" + (" (other when none fits)" if "other" in kinds else "") + ", also recorded in the user's usage log (nouez/usage-log.jsonl on this computer)." + optional_text(wording("review_help"), " ") + optional_text(wording("kind_help"), " ")},
                 "reason": {"type": "string", "description": f"Optional: one line on why this consultant, model and effort, for the same log (up to {REASON_CHARS} characters). Never the message itself."},
@@ -16075,6 +16179,16 @@ def tool_schemas():
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
     {
+        "name": "CloseStatusScreen",
+        "description": (
+            "Close nouez's status screen on the user's computer, as its own q key does, and say whether it "
+            "closed. Use it only when the user asks to close the status screen (the dashboard). "
+            "OpenStatusScreen opens it again."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
         "name": "CloseClaudeSession",
         "description": (
             "Close one Claude Code session running on the user's computer, for example a stuck one: "
@@ -16102,10 +16216,9 @@ def tool_schemas():
             + (("For read-only work, it suggests the " if writer_report else "It suggests the ")
                + "provider for StartConsultant and the model and effort for SendConsultantMessage, from "
                f"the CLIs installed, the models they list, the {optional_text(reader, after=' ')}usage left and "
-               f"public benchmarks, and says when none has room. Without a kind, or with details, it also shows that usage: {subscriptions}, each window with its "
+               f"nouez's model card, and says when none has room. Without a kind, or with details, it also shows that usage: {subscriptions}, each window with its "
                f"reset time and where the current pace lands; the {optional_text(reader, after=' ')}models and "
-               f"their effort levels; and {score_description}BullshitBench's green rates (fetched about weekly and kept; "
-               f"credit them when you show them). It changes nothing but {changes}{optional_text(wording('usage_read'), ', ')}."
+               f"their effort levels{score_description}. It changes nothing but {changes}{optional_text(wording('usage_read'), ', ')}."
                if readers else "Omit both kind and provider for the general usage report.")
             if providers else NO_CONNECTOR
         ),
@@ -16115,7 +16228,7 @@ def tool_schemas():
                 "kind": {"type": "string", **({"enum": kinds} if kinds else {}), "description": "The kind of consultation, for one suggestion with its notes. Default: one line for each kind."},
                 "provider": {"type": "string", **({"enum": providers} if providers else {}), "description": f"Only when the user named a provider{optional_text(wording('ask', ', '), ' (', ')')}: {'limit the budget to that provider' if writer_report else 'suggest a model and effort on that one'}.{optional_text(wording('budget_provider'), ' ')}"},
                 "family": {"type": "string", "maxLength": 20, "description": " ".join(filter(None, (budget_family, writer_family))) or NO_CONNECTOR},
-                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check and other, nouez then ranks the kind's picks by their measured scores on it."},
+                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check and other, nouez then ranks the kind's picks by the card's groups on it."},
                 "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, multi-document, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
                 "revision": {"type": "boolean", "description": "Choose a model for a send with revision=true. As for a review, exclude Claude models. Default false." if readers else "Revision reviews are unavailable with the connected consultants."},
                 "details": {"type": "boolean", "description": "With a kind, also show each subscription's usage windows, the models and the benchmark scores. Default false: with a kind, only the suggestion and its notes." + budget_options},
@@ -16205,6 +16318,7 @@ HANDLERS = {
     "CloseClaudeSession": close_claude_session,
     "ListProjects": list_projects,
     "OpenStatusScreen": open_status_screen,
+    "CloseStatusScreen": close_status_screen,
     "ConsultantBudget": consultant_budget,
     "NouezSettings": nouez_settings,
     "PhoneSetup": phone_setup,
@@ -16214,7 +16328,7 @@ HANDLERS = {
 # Who may call each tool, by dispatcher_identity: "no" is a session that isn't the phone dispatcher's,
 # "yes" the dispatcher's, "unknown" one nouez can't tell. A tool with no row is listed nowhere and
 # refused (refuse_outside_dispatcher_tools). The allow rules setup gives are their own list: DISPATCHER_TOOLS.
-ANYWHERE, PROJECT_ONLY = ("yes", "no", "unknown"), ("no",)
+ANYWHERE, PROJECT_ONLY, DISPATCHER_ONLY = ("yes", "no", "unknown"), ("no",), ("yes",)
 ROLES = {
     "StartConsultant": PROJECT_ONLY,
     "ListConsultants": PROJECT_ONLY,
@@ -16228,6 +16342,7 @@ ROLES = {
     "CloseClaudeSession": ANYWHERE,
     "ListProjects": ANYWHERE,
     "OpenStatusScreen": ANYWHERE,
+    "CloseStatusScreen": DISPATCHER_ONLY,
     "ConsultantBudget": PROJECT_ONLY,
     "NouezSettings": ANYWHERE,
     "PhoneSetup": ANYWHERE,  # listed only in the dispatcher (DISPATCHER_ONLY_TOOLS); elsewhere it refuses itself
@@ -16542,7 +16657,8 @@ DISPATCHER_START_WAIT = 8           # seconds install waits, per try, to see the
 DISPATCHER_SIGN_IN_TRIES = 12       # looks at nouez's sign-in start, 5 s apart, before a supervisor it started gives up
 NOUEZ_HEAD = b'"""nouez: MCP server'  # how nouez's server.py starts: a sign-in start running another server.py isn't nouez's
 DISPATCHER_TOOLS = ("OpenClaudeSession", "ListClaudeSessions", "ListProjects", "CloseClaudeSession",
-                    "NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus", "OpenStatusScreen")
+                    "NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus", "OpenStatusScreen",
+                    "CloseStatusScreen")
 # The tools setup gives allow rules to, in this order; what the dispatcher may call is ROLES, and
 # TrustProject, which it may call, gets none.
 # Tools added to DISPATCHER_TOOLS after the first dispatchers were set up: the supervisor adds their
@@ -16550,7 +16666,8 @@ DISPATCHER_TOOLS = ("OpenClaudeSession", "ListClaudeSessions", "ListProjects", "
 DISPATCHER_TOOLS_ADDED = ("NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus")
 # Tools whose rule only `setup` gives: nouez before 0.33 gave OpenStatusScreen's rule too, so its absence
 # may be the user's removal, which the supervisor must not undo; nor does it count as a rule changed.
-DISPATCHER_TOOLS_SETUP_ONLY = ("OpenStatusScreen",)
+# CloseStatusScreen goes with it.
+DISPATCHER_TOOLS_SETUP_ONLY = ("OpenStatusScreen", "CloseStatusScreen")
 TERMINAL_CODES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 # The status line claude remote-control redraws: `·✔︎· Connected · dispatcher`, `·|· Reconnecting · dispatcher`.
 STATUS_LINE = re.compile(r"^[^\w]{0,12}(Connected|Reconnected|Reconnecting|Connecting|Disconnected|[Nn]ot [Cc]onnected)"
@@ -16596,7 +16713,8 @@ project's own session.
   marks and MCP servers that are gone. A trust mark comes back as in "Trust". An MCP server comes
   back only at the computer, with the command it gives.
 - **Status:** for "status?", `NouezStatus`, in a few lines. `OpenStatusScreen` only when the user
-  asks to see the status screen on the computer.
+  asks to see the status screen on the computer, and `CloseStatusScreen` only when they ask to close
+  it (they may call it the dashboard).
 
 ## Trust
 
@@ -18399,6 +18517,7 @@ DISPATCHER_MD_EARLIER = {
     "6cd0790250364271ca351d8fc2bd6a43261d25e763d3b1ee5a6570a8e344e3a6": "0.29.0",
     "b6e9ba3584c2b78534a5c8dced8bcb6bda4bbcac5ff0d33de897f9b65f78a75e": "0.30.0",  # to 0.32.0
     "3d5808a283576cd93333a23155630fa88845254c42740d819da52306f4c8d784": "0.33.0",  # to 0.35.1
+    "9cdbe5eb8809d364bcb6534db56fcce8f06ade847e395c4563760ae53e77f8bc": "0.36.0",  # to 0.37.4
 }
 DISPATCHER_MD_PROJECTS = "only directly inside `"  # what came before the projects folder in 0.23.0 and 0.24.0
 
@@ -20099,12 +20218,13 @@ def remove_old_approvals():
 
 def tidy():
     """Delete what nouez keeps past its time (docs/how-it-works.md, Files): saved replies and diffs, the turn
-    files of long-stopped consultants (each connected connector's `prune`), old usage logs, and 0.32's
-    approvals.json. Run when a server starts."""
+    files of long-stopped consultants (each connected connector's `prune`), old usage logs, 0.32's
+    approvals.json and the score file nouez kept until 0.37.2. Run when a server starts."""
     prunes = [CONNECTOR_OPS[p]["prune"] for p in CONSULTANT_PROVIDERS if p in CONNECTOR_OPS and "prune" in CONNECTOR_OPS[p]]
     for step in (prune_replies, prune_patches, *prunes,
                  prune_window_entries,
-                 lambda: rotate_usage_log(usage_log_file()), remove_old_approvals):
+                 lambda: rotate_usage_log(usage_log_file()), remove_old_approvals,
+                 lambda: remove_cache_file(os.path.join(nouez_cache_dir(), "bsb-scores.json"))):
         try:
             step()
         except Exception as e:  # one failing step mustn't stop the others, or the server

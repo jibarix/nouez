@@ -48,9 +48,9 @@ updates. Below, `NOUEZ` stands for `py -3 -I "${CLAUDE_PLUGIN_DATA}/app/server.p
    If none is installed, recommend one and ask whether to set it up: it is nouez's main feature, a
    session that stays running on this computer from each sign-in, so the Claude app on the phone can
    open a session in any project, make a folder for a new one, and list and close sessions, with
-   nothing started by hand at the computer. Without it, the phone reaches only Remote Control
-   sessions and servers the user starts at the computer, each in its own project, and none after a
-   restart.
+   nothing started by hand at the computer. Without it, the phone reaches Remote Control
+   sessions and servers the user starts at the computer, and folders they added in the Claude
+   desktop app while it is open; for a few fixed folders that may be enough.
    Say what it grants before asking: anyone signed in to their claude.ai account can open, resume
    and close Claude Code sessions on this computer (closing one loses the work it was doing); a
    quiet project inside a projects folder is trusted when opened, without a question; and the
