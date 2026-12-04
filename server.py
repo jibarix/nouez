@@ -62,7 +62,6 @@ import threading
 import time
 import unicodedata
 import urllib.parse
-import urllib.request
 import uuid
 
 try:  # this file as Python read it, as near that moment as can be: top restarts when it changes
@@ -72,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.38.0"
+SERVER_VERSION = "0.38.1"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -2480,7 +2479,7 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
 # A consultant on Google's Antigravity CLI (`agy`). Each message runs one `agy` process in print
 # mode, detached, so the turn outlives the call and the MCP server: the message goes in on stdin
 # (no command line limit), the NDJSON events go to a file, and the next message continues the
-# same agy conversation with --conversation. Every run carries AGY_READ_ONLY. nouez keeps, under
+# same agy conversation with --conversation. Every turn carries AGY_READ_ONLY. nouez keeps, under
 # nouez/agy/<consultant id>/, the consultant's record and each turn's message, events and error
 # output, on this computer only. A turn is shaped like a Codex turn (status, items, startedAt,
 # durationMs), so the reply, history and log code is shared.
@@ -3050,7 +3049,7 @@ AGY_WINDOWS = {"weekly": 7 * 86400, "5h": 5 * 3600}
 
 
 def agy_group(now, agy_live):
-    """Antigravity's quota groups, from `agy -p /usage`, as a subscription for the screen, with the
+    """Antigravity's quota groups, from `agy usage`, as a subscription for the screen, with the
     quota failures the consultants' turns show (read first, as for a pick)."""
     try:
         reconcile_agy_quota(now)
@@ -3061,7 +3060,7 @@ def agy_group(now, agy_live):
              # In the top bar: "Gemini" for its Gemini group, "AG " and its name for another; and beside its card's title.
              "badge": "Gemini", "badge_prefix": "AG ", "card_note": " · Google's quota"}
     if agy_live.get("checking"):
-        return {**group, "checking": True, "empty": "checking (agy -p /usage takes a while)…"}
+        return {**group, "checking": True, "empty": "checking (agy takes a while)…"}
     if not isinstance(agy_live.get("groups"), list):
         unknown = f"usage not known: {agy_live.get('error') or 'agy gave no quota'}"
         for q in agy_hit_windows(None, now):  # the quota failures nouez saw still hold, as for the picks
@@ -3080,7 +3079,7 @@ def agy_group(now, agy_live):
 AGY_READ_ONLY = {"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)"]}}
 
 
-AGY_USAGE_SECONDS = 60  # agy -p /usage can take over 20 s on a busy computer
+AGY_USAGE_SECONDS = 60  # agy's usage read can take over 20 s on a busy computer
 
 
 def agy_command(env=None):
@@ -3096,34 +3095,81 @@ def agy_command(env=None):
     return None
 
 
-AGY_USAGE_CACHE = 90  # seconds a quota reading is reused: agy takes seconds to answer, and each send reads it
+AGY_USAGE_CACHE = 90  # seconds a quota reading is reused, by every nouez process: agy takes seconds to answer, and each send reads it
 
 
-_agy_usage = {"at": 0.0, "agy": None, "value": None, "reading": False}
+_agy_usage = {"at": 0.0, "agy": None, "value": None, "reading": False, "old_form": None}
+
+
+def agy_usage_path():
+    return os.path.join(agy_root(), "usage.json")
 
 
 def read_agy_usage():
-    """Antigravity's quota from `agy -p /usage` (a read-only command that runs no model turn), as
-    {"groups": [...]}; {"error": ...} if agy didn't answer; None if agy isn't installed. A reading
-    is reused for AGY_USAGE_CACHE seconds, with "read_at": when agy answered; a failed one isn't."""
+    """Antigravity's quota from `agy usage --json` (an account query: no model turn, no tool), as
+    {"groups": [...]}; {"error": ...} if agy didn't answer; None if agy isn't installed. A reading,
+    with "read_at": when agy answered, is reused for AGY_USAGE_CACHE seconds, by this process and,
+    through agy/usage.json, by every other nouez process for the same agy; a failed one isn't kept."""
     agy = agy_command()
     if not agy:
         return None
     with _agy_guard:
         if _agy_usage["agy"] == agy and 0 <= time.time() - _agy_usage["at"] < AGY_USAGE_CACHE:
             return _agy_usage["value"]
-    got = _read_agy_usage(agy)
-    if "groups" in got:
+    got = agy_saved_usage(agy, time.time())
+    if got is None:
+        got = _read_agy_usage(agy)
+        if "groups" not in got:
+            return got
         got["read_at"] = time.time()
-        with _agy_guard:
-            _agy_usage.update(at=time.time(), agy=agy, value=got)
+        try:
+            write_json_atomic(agy_usage_path(), {"agy": agy, "read_at": got["read_at"], "groups": got["groups"]})
+        except (BridgeError, OSError) as e:  # the next process reads agy itself
+            log("agy usage not saved:", repr(e))
+    with _agy_guard:
+        _agy_usage.update(at=got["read_at"], agy=agy, value=got)
     return got
 
 
-def _read_agy_usage(agy):
+def agy_saved_usage(agy, now):
+    """The reading a nouez process saved in agy/usage.json for this agy, while it is under
+    AGY_USAGE_CACHE seconds old, else None."""
+    path = agy_usage_path()
     try:
-        done = subprocess.run([agy, "-p", "/usage", "--output-format", "json", "--settings", json.dumps(AGY_READ_ONLY)],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+        data = read_json_file(path) if os.path.exists(path) else None
+    except (BridgeError, OSError):
+        return None
+    if not isinstance(data, dict) or data.get("agy") != agy or not isinstance(data.get("groups"), list):
+        return None
+    at = number(data.get("read_at"))
+    if at is None or not 0 <= now - at < AGY_USAGE_CACHE:
+        return None
+    return {"groups": data["groups"], "read_at": at}
+
+
+# What agy says to a command or flag it doesn't have (agy 1.5.24, exit code 2).
+AGY_UNKNOWN = re.compile(r"unexpected argument|flags provided but not defined")
+
+
+def _read_agy_usage(agy):
+    """`agy usage --json`; on an agy that says it has no such command, `agy -p /usage` with
+    AGY_READ_ONLY, which this process then keeps using for that agy. Any other failure (signed out,
+    no answer) is returned as it is."""
+    if _agy_usage["old_form"] != agy:
+        got = _run_agy_usage([agy, "usage", "--json"])
+        if not got.get("unknown"):
+            got.pop("unknown", None)
+            return got
+    old = _run_agy_usage([agy, "-p", "/usage", "--output-format", "json", "--settings", json.dumps(AGY_READ_ONLY)])
+    old.pop("unknown", None)
+    if "groups" in old:
+        _agy_usage["old_form"] = agy
+    return old
+
+
+def _run_agy_usage(argv):
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               stdin=subprocess.DEVNULL, timeout=AGY_USAGE_SECONDS, cwd=tempfile.gettempdir(),
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -3139,7 +3185,7 @@ def _read_agy_usage(agy):
             return {"groups": data["groups"]}
         break
     last = (done.stderr.strip().splitlines() or ["no quota in its answer"])[-1]
-    return {"error": f"agy: {last[:120]}"}
+    return {"error": f"agy: {last[:120]}", "unknown": done.returncode != 0 and bool(AGY_UNKNOWN.search(done.stderr))}
 
 
 def agy_budget(now, agy_live=None, state=None):
@@ -5576,22 +5622,23 @@ def release_cache_file():
     return os.path.join(nouez_cache_dir(), "latest-release.json")
 
 
-class SameSiteRedirect(urllib.request.HTTPRedirectHandler):
-    """Follows a redirect only to the same scheme, host and port. urllib keeps a request's own
-    headers on a redirect, so without this an Artificial Analysis key could go to another site."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
-        try:
-            same = (old.scheme, old.hostname, old.port) == (new.scheme, new.hostname, new.port)
-        except ValueError:  # a port that isn't a number
-            same = False
-        if not same:
-            return None  # urllib then raises HTTPError for the redirect itself
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def web_opener():
+    """urllib's opener with a redirect handler that follows a redirect only to the same scheme, host
+    and port. urllib keeps a request's own headers on a redirect, so without it an Artificial
+    Analysis key could go to another site. urllib.request is loaded only where it is used: it is
+    about a third of the status line's start, which never needs it."""
+    import urllib.request
+
+    class SameSiteRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+            try:
+                same = (old.scheme, old.hostname, old.port) == (new.scheme, new.hostname, new.port)
+            except ValueError:  # a port that isn't a number
+                same = False
+            if not same:
+                return None  # urllib then raises HTTPError for the redirect itself
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
     return urllib.request.build_opener(SameSiteRedirect)
 
 
@@ -5603,6 +5650,7 @@ def fetch_json(url, headers, timeout, limit):
     base = url.split("?", 1)[0]
     if base not in (RELEASES_URL, AA_MODELS_URL):
         raise OSError(f"nouez makes no web request to {url}")
+    import urllib.request  # see web_opener
     req = urllib.request.Request(url, headers={**headers, "User-Agent": f"nouez/{SERVER_VERSION}"})
     with web_opener().open(req, timeout=timeout) as r:
         data = r.read(limit + 1)
@@ -10579,6 +10627,12 @@ def run_statusline(argv):
         except Exception:  # a status line must never break
             pass
     return 0
+
+
+def statusline_main(argv):
+    """`statusline`'s start, from the command line or from STATUSLINE_LOADER."""
+    sys.stdout.reconfigure(encoding="utf-8")
+    return run_statusline(argv)
 
 
 def claude_budget(now, path=None):
@@ -16717,6 +16771,7 @@ def client_request(method, params, timeout=5):
 
 
 def path_from_uri(uri):
+    import urllib.request  # see web_opener; first, as it makes `urllib` local to this function
     parsed = urllib.parse.urlparse(uri)
     if parsed.scheme != "file":
         return None
@@ -18945,7 +19000,8 @@ def statusline_offer(dry_run, add, out=print, ask=None):
     """The end of a setup that went well (#52): when Claude Code's user settings have no status
     line, offer nouez's, which passes Claude Code's usage to nouez, and add it only on a yes: `add`
     (--statusline), or `ask`, a question on a terminal (asked only when stdin and stdout are one).
-    Without either it says how to add it. A status line of the user's own is kept, with how to pass
+    Without either it says how to add it. One an earlier setup wrote in an older form is changed to
+    the current one only with `add`. A status line of the user's own is kept, with how to pass
     its input on. The settings are copied first (write_settings). Never fails the setup."""
     config = os.path.abspath(claude_config_dir())
     path = os.path.join(config, "settings.json")
@@ -18966,6 +19022,22 @@ def statusline_offer(dry_run, add, out=print, ask=None):
             out(f"\nCouldn't read {path} to offer nouez's status line: {e}")
             return
         entry = data.get("statusLine")
+        old = entry.get("command") if isinstance(entry, dict) else None
+        if ours_statusline(entry) and old != command and setup_statusline(old, os.path.abspath(__file__)):
+            # One an earlier setup wrote (before 0.38.1, it ran server.py as a script, compiled each time).
+            if dry_run or not add:
+                out(f"\n{path} has nouez's status line in an older, slower form. "
+                    + ("Would change it to: " if dry_run else "Run setup again with --statusline to change it to: ")
+                    + command)
+                return
+            data["statusLine"] = {**entry, "command": command}
+            try:
+                write_settings(settings, data, raw, out)
+            except OSError as e:
+                out(f"Couldn't change {path}: {e}{sandbox_hint(e)}")
+                return
+            out(f"Changed nouez's status line in {path} to its faster form; a new Claude Code session uses it.")
+            return
         if ours_statusline(entry):
             out(f"\n{path} already has nouez's status line, which passes Claude Code's usage to nouez.")
             return
@@ -19896,7 +19968,17 @@ SCRIPT_IN_COMMAND = re.compile(r""""((?:[A-Za-z]:[\\/]|/)[^"]*?server\.py)"|'((?
                                r"""|((?:[A-Za-z]:[\\/]|/)[^\s"']*server\.py)(?=[\s)]|$)""")
 
 
-SETUP_STATUSLINE = re.compile(r"""\s*("[^"]*"|[^\s"'&;|<>()$`]+)\s+("[^"]*"|[^\s"'&;|<>()$`]+)\s+statusline\s*""")
+# The status line runs on each of a session's events. Run as a script, server.py is compiled in full
+# each time (about a third of a second of CPU, more on a busy computer); this loads it by its path as a module instead, so Python reuses
+# its compiled copy in __pycache__. Its arguments are as for `server.py statusline`.
+STATUSLINE_LOADER = ("import importlib.util as u,sys;s=u.spec_from_file_location('server',sys.argv[1]);"
+                     "m=sys.modules['server']=u.module_from_spec(s);s.loader.exec_module(m);"
+                     "sys.exit(m.statusline_main(sys.argv[3:]))")
+
+
+SETUP_STATUSLINE = re.compile(r"""\s*("[^"]*"|[^\s"'&;|<>()$`]+)\s+"""  # the Python
+                              + r'(?:-I\s+-c\s+"' + re.escape(STATUSLINE_LOADER) + r'"\s+)?'  # 0.38.1's loader
+                              + r"""("[^"]*"|[^\s"'&;|<>()$`]+)\s+statusline\s*""")
 
 
 def setup_statusline(command, here):
@@ -20330,7 +20412,8 @@ USAGE_SETUP_DAYS = 7  # doctor: a status line that saved nothing for this long i
 
 
 def usage_command(sub):
-    """The command for Claude Code's settings that runs `server.py <sub>` with this Python."""
+    """The command for Claude Code's settings that runs `server.py <sub>` with this Python (the
+    status line through STATUSLINE_LOADER)."""
     # Quoted only when needed: the status-line command may run in PowerShell, which prints a quoted first word instead
     # of running it, as well as in a POSIX shell.
     # So the Python is named bare when PATH finds this one under that name: "C:/Program Files/..."
@@ -20344,7 +20427,10 @@ def usage_command(sub):
                 break
         except OSError:
             pass
-    return " ".join(f'"{p}"' if re.search(r"[\s'\"&;|<>()$`]", p) else p for p in paths) + f" {sub}"
+    if sub.split()[0] == "statusline":
+        paths[1:1] = ["-I", "-c", f'"{STATUSLINE_LOADER}"']
+    return " ".join(f'"{p}"' if re.search(r"[\s'\"&;|<>()$`]", p) and not p.startswith('"') else p
+                    for p in paths) + f" {sub}"
 
 
 def usage_setup_report():
@@ -20700,8 +20786,7 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8")
         sys.exit(run_restore(sys.argv[2:]))
     if sys.argv[1:2] == ["statusline"]:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.exit(run_statusline(sys.argv[2:]))
+        sys.exit(statusline_main(sys.argv[2:]))
     if sys.argv[1:] == ["hook"]:
         sys.stdout.reconfigure(encoding="utf-8")
         sys.exit(run_hook())
