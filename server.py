@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.38.1"
+SERVER_VERSION = "0.39.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -1492,11 +1492,12 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
                 "model": overrides.get("model") or was["model"], "effort": overrides.get("effort") or was["effort"],
                 "changed": sorted(k for k, v in overrides.items() if v != was[k]) or None,
                 "kind": kind, "reason": reason, "chars": len(message), "owner_words": bool(owner_words) or None,
-                "routed": bool(routed and overrides) or None,
+                "footer": bool(footer_request(kind)) or None, "routed": bool(routed and overrides) or None,
                 "base": args.get("base"), "patch": patch_digest(digest), **usage_snapshot({"codex": client})})
         if not timeout:
             return f"Delivered to {name} ({mode}, turn {turn_id}). {read_later(tid, turn_id)}{quota}"
         try:
+            sent = turn_id
             done, turn_id, turn = wait_for_turn(client, tid, turn_id, timeout, cancel, text,
                                                 progress_reporter(progress, name))
         except (BridgeError, OSError) as e:
@@ -1505,7 +1506,7 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
                               f"failed: {e} Don't send the message again; read the reply with "
                               f"GetConsultantReply (turn_id {turn_id}).") from None
         if done:
-            note = record_reply(tid, name, turn)
+            note = record_reply(tid, name, turn, asked=origin_turn(turn, sent))
             now_on = running_on(thread)
             picked = f", nouez's pick for a {kind}" if routed else ""
             changed = (f"\n\n(This message was already in turn {current['id']}, so it wasn't sent again"
@@ -1517,6 +1518,13 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
             name, turn_id, turn,
             f"Delivered ({mode}), but no reply within {timeout:.0f}s. Don't send the message again. "
             f"{read_later(tid, turn_id)}{quota}")
+
+
+def origin_turn(turn, asked):
+    """The turn a reply's message went to: for a turn that only carries another on (no message of its
+    own), the first of its chain, which a read of the latest turn alone wouldn't know; else `asked`."""
+    first = continued_from(turn)
+    return first if first and not user_texts(turn) else asked
 
 
 def carried_note(asked, turn):
@@ -1550,7 +1558,7 @@ def codex_reply(to, args, timeout, offset, cancel, progress):
             if not done:
                 return carried_note(asked, turn) + still_working_reply(name, tid, turn)
         carried = carried_note(asked, turn)
-        note = record_reply(tid, name, turn)
+        note = record_reply(tid, name, turn, asked=origin_turn(turn, asked))
         if offset:
             return reply_part(name, turn, offset, carried)
         out = carried + format_turn(name, turn) + note
@@ -2335,7 +2343,7 @@ def codex_wait(thread_id, turn_id):
         if not done:
             print_unfinished(name, tid, turn_id, turn, stall)
             return 0
-        print_finished(name, tid, f"thread {tid}", turn_id, turn)
+        print_finished(name, tid, f"thread {tid}", turn_id, turn, origin_turn(turn, asked))
         notes = []
         if turn_id != asked:
             notes.append(f"Turn {asked} was interrupted and Codex carried it on as turn {turn_id}, "
@@ -3886,7 +3894,7 @@ def send_agy_message(rec, args, message, sender, owner_words, timeout, kind, rea
                  "changed": [k for k, f in (("model", agy_base), ("effort", agy_level))
                              if f(model) != f(rec_before.get("model") or "")] or None if changed else None,
                  "kind": kind, "reason": reason, "chars": len(message), "owner_words": bool(owner_words) or None,
-                 "routed": bool(routed) or None, "base": args.get("base"), "patch": patch_digest(digest)}
+                 "footer": bool(footer_request(kind)) or None, "routed": bool(routed) or None, "base": args.get("base"), "patch": patch_digest(digest)}
         client = client_info().get("name")  # read here: log_send runs on a thread of its own
         if client:
             event["client"] = str(client)[:100]
@@ -10314,6 +10322,7 @@ def send_consultant_message(args, cancel=None, progress=None):
     if owner_words:
         message = (f"The user's own words, as they typed them:\n<<<\n{owner_words}\n>>>\n\n"
                    f"The rest of this message is {sender}'s.\n\n{message}")
+    message = with_footer_request(message, kind)
     if writer:
         return writer[0]["send"](writer[1], args, message, sender, owner_words, timeout, kind, reason, cancel, progress)
     if kind == "write-code":
@@ -10922,6 +10931,35 @@ CONSULT_NOTES = {
 }
 # Added in code to these kinds' notes, so a prompts file can't drop the line nouez reads the verdict from.
 VERDICT_NOTE = "Ask for \"Verdict: OK\" or \"Verdict: CHANGES\" on its first line, where nouez reads it."
+# Added by nouez to the message itself for these kinds (whoever writes the brief, and to a blind second
+# opinion), so the status screen can count what reviews find and what re-checks judge fixed.
+FOOTER_KINDS = ("review", "re-check", "plan-critique")
+FINDINGS_REQUEST = ("(nouez counts findings: close your reply with this line, in English whatever the language "
+                    "of the rest: \"Findings: N\", N being how many problems you newly raise in this reply, "
+                    "0 if none, not counting earlier ones restated.")
+RESOLVED_REQUEST = (" Follow it with a last line, \"Resolved: N of M\", M being how many earlier findings you "
+                    "assessed in this reply and N how many of them you judge fixed.")
+
+
+def footer_request(kind):
+    """The request for the count footer nouez adds to a message of `kind`, or ""."""
+    if kind not in FOOTER_KINDS:
+        return ""
+    return FINDINGS_REQUEST + (RESOLVED_REQUEST if kind == "re-check" else "") + ")"
+
+
+def with_footer_request(message, kind):
+    """`message` with its kind's footer request at the end, once: a blind second opinion resends a
+    first brief that already ends with one, perhaps another kind's, which this one replaces."""
+    request = footer_request(kind)
+    bare = message.rstrip()
+    for other in FOOTER_KINDS:
+        if bare.endswith(footer_request(other)):
+            bare = bare[:-len(footer_request(other))].rstrip()
+            break
+    else:
+        bare = message if not request else bare
+    return bare + "\n\n" + request if request else bare
 SECOND_OPINION = ("When you and the consultant disagree on a finding, ask the other provider blind: "
                   "StartConsultant with its provider and new=true, then SendConsultantMessage with "
                   "second_opinion_of set to the first consultant, which sends the review's original brief "
@@ -11775,22 +11813,59 @@ def verdict_of(reply, status="completed"):
     return None
 
 
+FOOTER_LINE = re.compile(r"[*_]*(findings|resolved)[*_]*\s*:\s*[*_]*(.*?)[*_]*", re.I)
+FOOTER_VALUES = {"findings": re.compile(r"(\d+)"), "resolved": re.compile(r"(\d+)\s+of\s+(\d+)", re.I)}
+def footer_of(reply, status="completed"):
+    """The count footer at the very end of a finished reply: {"findings": N or None, "resolved": [N, M]
+    or None}. Only the reply's last two non-empty lines are taken, each a plain "Findings:" or
+    "Resolved:" line (bold allowed; not quoted or indented as code), so a count quoted earlier isn't
+    read; a value that isn't a count (or a resolved count over its total) leaves only that field
+    unread. None for a turn that failed or was interrupted."""
+    if status in UNFINISHED:
+        return None
+    found = {"findings": None, "resolved": None}
+    seen = set()
+    for line in reversed([line for line in (reply or "").splitlines() if line.strip()][-2:]):
+        code = line.startswith(("    ", "\t"))
+        m = None if code else FOOTER_LINE.fullmatch(line.strip())
+        if not m:
+            break
+        label = m.group(1).lower()
+        if label in seen:
+            continue
+        seen.add(label)
+        v = FOOTER_VALUES[label].fullmatch(m.group(2).strip())
+        try:
+            values = [int(x) for x in v.groups()] if v else None
+        except ValueError:  # a number too long for int()
+            values = None
+        if not values:
+            continue
+        if label == "findings":
+            found["findings"] = values[0]
+        elif values[0] <= values[1]:
+            found["resolved"] = values
+    return found
+
+
 def logged_verdict(reply):
     """A logged reply's verdict, by the rule of this version for one whose turn didn't finish, so
     replies logged by an older version count the same."""
     return "incomplete" if reply.get("status") in UNFINISHED else reply.get("verdict")
 
 
-def record_reply(thread_id, name, turn, path=None):
-    """Log how a finished turn came out (the TUI keeps one line per turn). Returns the note on the
-    review rounds to add to the reply shown (see round_note), or ""."""
+def record_reply(thread_id, name, turn, path=None, asked=None):
+    """Log how a finished turn came out (the TUI keeps one line per turn). `asked`: the turn the message
+    went to, when the connector carried it on as `turn` (logged so the reply joins its send). Returns the note
+    on the review rounds to add to the reply shown (see round_note), or ""."""
     if not isinstance(turn, dict) or turn.get("status") in (None, "inProgress"):
         return ""
     reply = turn_reply(turn)
     verdict = verdict_of(reply, turn.get("status"))
     record_usage({"event": "reply", "consultant": name, "thread": thread_id, "turn": turn.get("id"),
                   "status": turn.get("status"), "ms": number(turn.get("durationMs")),
-                  "chars": len(reply), "verdict": verdict,
+                  **({"asked": asked} if asked and asked != turn.get("id") else {}),
+                  "chars": len(reply), "verdict": verdict, "footer": footer_of(reply, turn.get("status")),
                   **({"provider": turn["provider"]} if turn.get("provider") else {}),
                   **({"tokens": turn["usage"]} if isinstance(turn.get("usage"), dict) else {}),
                   **({"tokens_scope": turn["usageScope"]} if isinstance(turn.get("usageScope"), str) else {})}, path)
@@ -12199,6 +12274,46 @@ def median(values):
     return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
 
 
+def reply_turn(reply):
+    """The turn a logged reply answers: the one its message went to, which its connector may have carried on
+    under another id (record_reply's `asked`)."""
+    return reply.get("asked") or reply.get("turn")
+
+
+def footer_counts(sends, replies):
+    """What the count footers of the replies read say, for messages nouez asked one of (a send logged
+    with "footer"; older messages weren't asked): reviews and critiques with findings, the findings
+    reported, re-checks' judged-fixed and assessed totals, and replies giving no count."""
+    asked = collections.defaultdict(set)  # a turn's kinds: a re-check steered into a review asks both counts
+    for e in sends:
+        if e.get("footer") and e.get("turn"):
+            asked[e["turn"]].add(e.get("kind"))
+    c = {"read": 0, "counted": 0, "found": 0, "findings": 0, "no_count": 0,
+         "rechecks": 0, "fixed": 0, "assessed": 0, "no_resolved": 0}
+    for r in replies:
+        kinds = asked.get(reply_turn(r))
+        if not kinds:
+            continue
+        c["read"] += 1
+        footer = r.get("footer") if isinstance(r.get("footer"), dict) else {}
+        n = footer.get("findings")
+        if isinstance(n, int):
+            c["counted"] += 1
+            c["found"] += n > 0
+            c["findings"] += n
+        else:
+            c["no_count"] += 1
+        if "re-check" in kinds:
+            pair = footer.get("resolved")
+            if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, int) for x in pair):
+                c["rechecks"] += 1
+                c["fixed"] += pair[0]
+                c["assessed"] += pair[1]
+            else:
+                c["no_resolved"] += 1
+    return c
+
+
 def log_summary(events, since=None):
     """Counts for the status screen from the usage log's events since a time (all if None)."""
     # A turn's reply as first read (a later read, by the waiter or GetConsultantReply, doesn't move
@@ -12206,7 +12321,11 @@ def log_summary(events, since=None):
     first_reply, sent_at = {}, {}
     for e in events:
         if e.get("event") == "reply" and e.get("turn"):
-            first_reply.setdefault(e["turn"], e)
+            # A finished reply takes the place of an unfinished one its turn was carried on from.
+            prev = first_reply.get(reply_turn(e))
+            if prev is None or (prev.get("status") in UNFINISHED and e.get("status") not in UNFINISHED
+                                and e.get("turn") != prev.get("turn")):
+                first_reply[reply_turn(e)] = e
         elif e.get("event") == "send" and e.get("turn"):
             sent_at.setdefault(e["turn"], e["ts"])
     for pid in CONSULTANT_PROVIDERS:  # a connector whose older replies were logged in another shape
@@ -12220,13 +12339,13 @@ def log_summary(events, since=None):
     turns = {e.get("turn") for e in sends if e.get("turn")}
     # Replies to this period's messages; the verdicts and reply times come from these alone.
     replies = [first_reply[t] for t in dict.fromkeys(e.get("turn") for e in sends) if t in first_reply]
-    other = sum(1 for r in everything if r["turn"] not in turns and (since is None or r["ts"] >= since))
+    other = sum(1 for r in everything if reply_turn(r) not in turns and (since is None or r["ts"] >= since))
     count = collections.Counter
     by_thread = collections.defaultdict(list)
     for e in sends:
         if e.get("turn") not in by_thread[e.get("thread")]:  # a message steered into a turn isn't a round
             by_thread[e.get("thread")].append(e.get("turn"))
-    verdict_by_turn = {r["turn"]: logged_verdict(r) for r in replies}
+    verdict_by_turn = {reply_turn(r): logged_verdict(r) for r in replies}
     last = {e.get("thread"): e for e in sends}
     loops = []
     for tid, items in by_thread.items():
@@ -12266,6 +12385,7 @@ def log_summary(events, since=None):
         "reasons": count(e["reason"] for e in reversed(sends) if e.get("reason")),  # ties: latest first
         "projects": count(e.get("project") or "?" for e in sends),
         "verdicts": count(logged_verdict(r) or "none" for r in replies),
+        "footers": footer_counts(sends, replies),
         "statuses": count(r.get("status") or "?" for r in replies),
         "loops": sorted(loops, key=lambda x: -x["rounds"]),
         "reply_seconds": (median(times), sorted(times)[int(len(times) * 0.9)] if times else None),
@@ -13246,9 +13366,10 @@ def print_unfinished(name, thread_id, turn_id, turn, stall, **advice):
                         f"again in the background:\n{again}"))
 
 
-def print_finished(name, thread_id, whose, turn_id, turn):
-    """The waiter's report of an ended turn, reply included; `whose` names the thread for the reader."""
-    note = record_reply(thread_id, name, turn)
+def print_finished(name, thread_id, whose, turn_id, turn, asked=None):
+    """The waiter's report of an ended turn, reply included; `whose` names the thread for the reader,
+    `asked` the turn the message went to (see record_reply)."""
+    note = record_reply(thread_id, name, turn, asked=asked)
     print(f"The consultant's turn has ended ({whose}, turn {turn_id}).\n")
     print(format_turn(name, turn, WAITER_REPLY_CHARS) + note)
 
@@ -13285,6 +13406,22 @@ def columns(blocks, widths):
     return lines
 
 
+def footer_rows(f):
+    """The status screen's rows on what reviews, re-checks and plan critiques counted in their footers
+    (footer_counts), each short enough for an 80-column window; none before any was asked for."""
+    if not f or not f["read"]:
+        return []
+    rows = [f"  findings: {f['findings']} raised; {f['found']} of {f['counted']} counted replies raised some"]
+    if f["rechecks"]:
+        rows.append(f"  re-checks judged {f['fixed']} of {f['assessed']} earlier findings fixed "
+                    f"({f['rechecks']} repl{'y' if f['rechecks'] == 1 else 'ies'})")
+    missing = ([f"{f['no_count']} repl{'y' if f['no_count'] == 1 else 'ies'} (Findings)"] if f["no_count"] else []) + \
+              ([f"{f['no_resolved']} re-check{'' if f['no_resolved'] == 1 else 's'} (Resolved)"] if f["no_resolved"] else [])
+    if missing:
+        rows.append("  no count in " + " and ".join(missing))
+    return [""] + rows
+
+
 def consultation_rows(scr, summary, days, compact=False, table=True):
     period = period_text(days)
     if not summary["sends"] and not summary["other_replies"]:
@@ -13305,6 +13442,7 @@ def consultation_rows(scr, summary, days, compact=False, table=True):
     rows += [] if not table else columns([("by model and effort", s["models"]), ("by kind", s["kinds"]),
                                           ("verdicts", s["verdicts"]), ("by project", s["projects"])],
                                          (30, 22, 21, 23))  # 94 cells, as wide as the panel beside the cards
+    rows += footer_rows(s["footers"])
     if not compact:
         rows += ["", "  which kind went where"]
         rows += [f"  {n:>4}  {_printable(str(kind))} → {_printable(str(model))}"
