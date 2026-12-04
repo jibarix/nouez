@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.39.0"
+SERVER_VERSION = "0.40.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -16195,6 +16195,128 @@ def consultants_line(held, failed_usage=()):
                                                        "replies read not known (the usage log is off)."))
 
 
+PDH_MORE_DATA = 0x800007D2  # PdhGetFormattedCounterArrayW's "give me a buffer this big"
+COMPUTER_SAMPLE = 1.0  # seconds between the two readings a use rate (CPU, GPU) is taken from (PDH's own advice)
+COMPUTER_BAR = 14  # characters in each bar
+
+
+def pdh_status(status):
+    """A PDH call's status as Windows' unsigned number: ctypes gives it as a signed int, so a
+    warning such as PDH_MORE_DATA comes back negative."""
+    return status & 0xFFFFFFFF
+
+
+def busiest_gpu_engine(readings):
+    """The GPU's use as Task Manager shows it, from the per-process engine readings ({instance name:
+    %}, named "pid_<n>_luid_<adapter>_phys_<n>_eng_<n>_engtype_3D"): the processes added up on each
+    engine (one engine of one GPU, so two GPUs' 3D engines stay apart), the busiest engine, at most
+    100. None when nothing was read, which isn't an idle GPU."""
+    by_engine = collections.defaultdict(float)
+    for name, pct in readings.items():
+        by_engine[name.split("_luid_", 1)[-1]] += pct
+    return min(max(by_engine.values()), 100.0) if by_engine else None
+
+
+def read_computer():
+    """One reading of this computer (Windows): CPU and GPU use over COMPUTER_SAMPLE seconds, from
+    Windows' performance counters (English names, whatever Windows' language; CPU time, the measure
+    Task Manager shows since 2025, not its older "CPU Utility"), memory in use and the battery. A
+    value that couldn't be read is None, never 0."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Value(ctypes.Structure):
+        _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+    class Item(ctypes.Structure):
+        _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", Value)]
+
+    class Memory(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD)] + [
+            (name, ctypes.c_ulonglong) for name in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                                    "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                                    "ullAvailExtendedVirtual")]
+
+    class Power(ctypes.Structure):
+        _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte),
+                    ("BatteryLifePercent", ctypes.c_ubyte), ("SystemStatusFlag", ctypes.c_ubyte),
+                    ("BatteryLifeTime", wintypes.DWORD), ("BatteryFullLifeTime", wintypes.DWORD)]
+
+    fmt_double, valid = 0x00000200, (0, 1)  # PDH_FMT_DOUBLE; PDH_CSTATUS_VALID_DATA, _NEW_DATA
+    pdh, kernel32 = ctypes.WinDLL("pdh"), ctypes.WinDLL("kernel32")
+    cpu = gpu = None
+    query = wintypes.HANDLE()
+    if not pdh_status(pdh.PdhOpenQueryW(None, None, ctypes.byref(query))):
+        try:
+            cpu_counter, gpu_counter = wintypes.HANDLE(), wintypes.HANDLE()
+            has_cpu = not pdh_status(pdh.PdhAddEnglishCounterW(
+                query, r"\Processor Information(_Total)\% Processor Time", None, ctypes.byref(cpu_counter)))
+            has_gpu = not pdh_status(pdh.PdhAddEnglishCounterW(
+                query, r"\GPU Engine(*)\Utilization Percentage", None, ctypes.byref(gpu_counter)))
+            sampled = not pdh_status(pdh.PdhCollectQueryData(query))
+            time.sleep(COMPUTER_SAMPLE)
+            sampled = not pdh_status(pdh.PdhCollectQueryData(query)) and sampled
+            has_cpu, has_gpu = has_cpu and sampled, has_gpu and sampled
+            value = Value()
+            if has_cpu and not pdh_status(pdh.PdhGetFormattedCounterValue(
+                    cpu_counter, fmt_double, None, ctypes.byref(value))) and value.CStatus in valid:
+                cpu = min(max(value.doubleValue, 0.0), 100.0)
+            size, count = wintypes.DWORD(0), wintypes.DWORD(0)
+            if has_gpu and pdh_status(pdh.PdhGetFormattedCounterArrayW(
+                    gpu_counter, fmt_double, ctypes.byref(size), ctypes.byref(count), None)) == PDH_MORE_DATA:
+                buf = (ctypes.c_byte * size.value)()
+                if not pdh_status(pdh.PdhGetFormattedCounterArrayW(
+                        gpu_counter, fmt_double, ctypes.byref(size), ctypes.byref(count), buf)):
+                    items = ctypes.cast(buf, ctypes.POINTER(Item))
+                    gpu = busiest_gpu_engine({items[i].szName: items[i].FmtValue.doubleValue
+                                              for i in range(count.value) if items[i].FmtValue.CStatus in valid})
+        finally:
+            pdh.PdhCloseQuery(query)
+    memory = Memory(dwLength=ctypes.sizeof(Memory))
+    has_memory = kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)) and memory.ullTotalPhys
+    power = Power()
+    has_power = kernel32.GetSystemPowerStatus(ctypes.byref(power))
+    return {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "cpu": cpu, "gpu": gpu,
+        "ram_used_gb": (memory.ullTotalPhys - memory.ullAvailPhys) / 2**30 if has_memory else None,
+        "ram_total_gb": memory.ullTotalPhys / 2**30 if has_memory else None,
+        # BatteryFlag 128: no battery; 255: not known, as is a charge of 255. 8: charging.
+        "battery": ("none" if has_power and power.BatteryFlag == 128 else None
+                    if not has_power or power.BatteryFlag == 255 or power.BatteryLifePercent > 100
+                    else power.BatteryLifePercent),
+        "charging": bool(has_power and power.BatteryFlag != 255 and power.BatteryFlag & 8),
+        "plugged_in": bool(has_power and power.ACLineStatus == 1),
+    }
+
+
+def computer_bar(pct):
+    filled = round(COMPUTER_BAR * min(max(pct, 0.0), 100.0) / 100)
+    return "█" * filled + "░" * (COMPUTER_BAR - filled)
+
+
+def computer_lines(reading):
+    """ComputerStatus's text: a bar and a figure for each of CPU, RAM, GPU and battery, "no reading"
+    for one that couldn't be read, and the reading's time."""
+    def line(label, pct, figure):
+        return f"{label}  {computer_bar(pct)}  {figure}" if pct is not None else f"{label}  (no reading)"
+    used, total = reading["ram_used_gb"], reading["ram_total_gb"]
+    battery = reading["battery"]
+    state = "  charging" if reading["charging"] else "  plugged in" if reading["plugged_in"] else ""
+    lines = [line("CPU", reading["cpu"], f"{reading['cpu']:.0f}%" if reading["cpu"] is not None else ""),
+             line("RAM", 100 * used / total if total else None, f"{used:.1f} / {total:.1f} GB" if total else ""),
+             line("GPU", reading["gpu"], f"{reading['gpu']:.0f}%" if reading["gpu"] is not None else ""),
+             "BAT  none" if battery == "none" else line("BAT", battery, f"{battery}%{state}" if battery is not None else ""),
+             f"As of {reading['time']}"]
+    return "\n".join(lines)
+
+
+def computer_status(args, cancel=None, progress=None):
+    if os.name != "nt":
+        raise BridgeError("ComputerStatus reads Windows' counters, so it works on Windows only.")
+    return with_login_warning(computer_lines(read_computer()))
+
+
 def nouez_status(args, cancel=None, progress=None):
     now = time.time()
     lines = [f"nouez status, {time.strftime('%a %b %d %H:%M', time.localtime(now))}:"]
@@ -16798,6 +16920,16 @@ def tool_schemas():
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
+    {
+        "name": "ComputerStatus",
+        "description": (
+            "This computer at this moment, for \"how's the computer?\": CPU, memory, GPU and battery, each as "
+            "a bar and a figure, from Windows' performance counters (about a second). A value that couldn't "
+            "be read says so. Show the lines as they are. It changes nothing."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
     ]
 
 
@@ -16821,6 +16953,7 @@ HANDLERS = {
     "PhoneSetup": phone_setup,
     "RestoreClaudeConfig": restore_claude_config,
     "NouezStatus": nouez_status,
+    "ComputerStatus": computer_status,
 }
 # Who may call each tool, by dispatcher_identity: "no" is a session that isn't the phone dispatcher's,
 # "yes" the dispatcher's, "unknown" one nouez can't tell. A tool with no row is listed nowhere and
@@ -16846,6 +16979,7 @@ ROLES = {
     "PhoneSetup": ANYWHERE,  # listed only in the dispatcher (DISPATCHER_ONLY_TOOLS); elsewhere it refuses itself
     "RestoreClaudeConfig": ANYWHERE,
     "NouezStatus": ANYWHERE,
+    "ComputerStatus": ANYWHERE,
 }
 
 
@@ -17157,12 +17291,12 @@ DISPATCHER_SIGN_IN_TRIES = 12       # looks at nouez's sign-in start, 5 s apart,
 NOUEZ_HEAD = b'"""nouez: MCP server'  # how nouez's server.py starts: a sign-in start running another server.py isn't nouez's
 DISPATCHER_TOOLS = ("OpenClaudeSession", "ListClaudeSessions", "ListProjects", "CloseClaudeSession",
                     "NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus", "OpenStatusScreen",
-                    "CloseStatusScreen", "ShowClaudeWindow")
+                    "CloseStatusScreen", "ShowClaudeWindow", "ComputerStatus")
 # The tools setup gives allow rules to, in this order; what the dispatcher may call is ROLES, and
 # TrustProject, which it may call, gets none.
 # Tools added to DISPATCHER_TOOLS after the first dispatchers were set up: the supervisor adds their
 # rules to a folder set up before (add_missing_dispatcher_rules).
-DISPATCHER_TOOLS_ADDED = ("NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus")
+DISPATCHER_TOOLS_ADDED = ("NouezSettings", "PhoneSetup", "RestoreClaudeConfig", "NouezStatus", "ComputerStatus")
 # Tools whose rule only `setup` gives: nouez before 0.33 gave OpenStatusScreen's rule too, so its absence
 # may be the user's removal, which the supervisor must not undo; nor does it count as a rule changed.
 # CloseStatusScreen goes with it, and ShowClaudeWindow: without its rule, Claude Code asks on the phone.
@@ -17217,6 +17351,7 @@ project's own session.
   asks to see the status screen on the computer, and `CloseStatusScreen` only when they ask to close
   it (they may call it the dashboard).
 - **Windows:** `ShowClaudeWindow` shows or hides a session's window on the computer when the user asks.
+- **The computer:** for "how's the computer?", `ComputerStatus`.
 
 ## Trust
 
@@ -19027,6 +19162,7 @@ DISPATCHER_MD_EARLIER = {
     "3d5808a283576cd93333a23155630fa88845254c42740d819da52306f4c8d784": "0.33.0",  # to 0.35.1
     "9cdbe5eb8809d364bcb6534db56fcce8f06ade847e395c4563760ae53e77f8bc": "0.36.0",  # to 0.37.4
     "d214059c86f43de36ca9416a4820462f21f3a083c404d64c1077d64423095741": "0.37.5",  # to 0.37.6
+    "038a308161bd37861439f17446d852bb54f009e7b3d13e874a63163d6b28036b": "0.38.0",  # to 0.39.0
 }
 DISPATCHER_MD_PROJECTS = "only directly inside `"  # what came before the projects folder in 0.23.0 and 0.24.0
 

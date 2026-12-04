@@ -125,6 +125,7 @@ Add the rules `allow-rule` prints to `permissions.allow` in `~/.claude/settings.
 | `ListProjects` | List project folders |
 | `TrustProject` | Record your trust in a project folder |
 | `NouezStatus` | Short status of everything |
+| `ComputerStatus` | The computer's CPU, memory, GPU and battery now (Windows) |
 | `OpenStatusScreen` | Open the status screen on the computer |
 | `CloseStatusScreen` | Close it (dispatcher only) |
 | `NouezSettings` | Show or change nouez's settings |
