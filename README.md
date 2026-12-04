@@ -18,21 +18,18 @@ A Claude Code plugin for Windows. It lets you:
 
 ## Install
 
-```sh
-claude plugin marketplace add jibarix/nouez
-claude plugin install nouez@nouez
-```
+1. In a Claude Code session, type:
 
-Then start a new Claude Code session and run `/nouez:setup`. It asks before it changes your settings, and can set up:
+   ```
+   /plugin install nouez --marketplace jibarix/nouez
+   ```
 
-- permission rules, so a consultant's reply comes back without a prompt each time;
-- a status line, if you have none, so nouez can see Claude Code's usage;
-- plugin auto-update;
-- the phone dispatcher. You run it once in a terminal to answer Claude Code's questions. Then the `dispatcher install` step, which setup gives you, makes it start when you sign in to Windows.
+   Confirm the marketplace, and choose to install it for you (user scope), so the phone gets nouez too. If `/nouez:setup` isn't offered afterwards, type `/reload-plugins`. Before Claude Code 2.1.275, type `/plugin marketplace add jibarix/nouez`, then `/plugin install nouez@nouez`.
+2. Type `/nouez:setup`. It shows what it would change and asks everything in one go: with the phone or consultants only, a status line if you have none, plugin auto-update, and your projects folder.
+3. With the phone, setup may open a Claude Code window once, for Claude Code's question about trusting the dispatcher's folder (and Remote Control's first-time question). Answer it there and say "done". Setup then makes the dispatcher start each time you sign in to Windows.
+4. In the Claude app, open the session on `dispatcher` and ask "Which sessions are open?"
 
-When it finishes, run `/reload-plugins`.
-
-To remove nouez, run `/nouez:uninstall`, then `claude plugin uninstall nouez@nouez`.
+To remove nouez, run `/nouez:uninstall`, then uninstall it in `/plugin`.
 
 ## From your phone
 

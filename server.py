@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.40.1"
+SERVER_VERSION = "0.41.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -19506,12 +19506,11 @@ def dispatcher_setup(folder, dry_run=False, out=print, projects=None, statusline
     command = shlex.join(["claude", *DISPATCHER_ARGS])
     if not trusted:
         where = f"in PowerShell: Set-Location -LiteralPath {powershell_quoted(folder)}"
-        out(f"\nNext, once, {where}, run\n"
+        out(f"\nNext, once, {where}, run `claude`, answer Claude Code's question about trusting the "
+            f"folder ({DISPATCHER_TRUST_NOTE}), and quit it with /exit. Then run\n"
             f"    {command}\n"
-            f"answer Claude Code's question about trusting the folder ({DISPATCHER_TRUST_NOTE}) and any "
-            "question Remote Control asks, "
-            "check that the Claude app lists the computer, then stop it with Ctrl+C. A server started at "
-            "sign-in has no one to answer them.")
+            "answer any question Remote Control asks, check that the Claude app lists the computer, then "
+            "stop it with Ctrl+C. A server started at sign-in has no one to answer them.")
     install = shlex.join(["server.py", "dispatcher", "install", *dispatcher_flags(folder)])
     out(f"\n{'Then' if not trusted else 'Next'}: `{install}` starts it at sign-in.")
     statusline_offer(dry_run, statusline, out, ask)
@@ -19976,9 +19975,9 @@ def dispatcher_install(folder, dry_run=False, force=False, out=print, projects=N
         blocking.append(unfit)
     if os.path.isdir(folder) and dispatcher_trusted(folder) is not True:
         problems.append(f"Claude Code isn't trusted in {folder} itself yet ({DISPATCHER_TRUST_NOTE}), so a server "
-                        f"started at sign-in would wait at that question. Run "
-                        f"`{shlex.join(['claude', *DISPATCHER_ARGS])}` there once and answer it "
-                        "(`server.py dispatcher setup` says how).")
+                        f"started at sign-in would wait at that question. Run `claude` there once and answer it "
+                        "(`/nouez:setup` opens that window for you; from a clone, `server.py dispatcher setup` "
+                        "says how).")
     if blocking or (problems and not force):
         out("Nothing was installed:\n- " + "\n- ".join(blocking + problems)
             + ("" if blocking else "\n(--force installs anyway.)"))
@@ -20149,8 +20148,8 @@ def dispatcher_report(say):
     profile = (state or {}).get("claude_state")
     trusted = dispatcher_trusted(folder, profile if isinstance(profile, str) else None)
     say(True if trusted else None, "Claude Code is trusted there" if trusted
-        else f"Claude Code isn't trusted there itself yet ({DISPATCHER_TRUST_NOTE}): run `"
-        + shlex.join(["claude", *DISPATCHER_ARGS]) + "` in it once and answer its questions")
+        else f"Claude Code isn't trusted there itself yet ({DISPATCHER_TRUST_NOTE}): run `claude` in it once "
+        "and answer its trust question (`/nouez:setup` opens that window for you)")
     if installed == "off":
         text = (f"its sign-in start is turned off ({dispatcher_start_name()}); `server.py dispatcher install` "
                 "turns it back on")
