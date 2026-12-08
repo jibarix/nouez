@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.41.0"
+SERVER_VERSION = "0.41.1"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -6277,7 +6277,6 @@ def start_claude(spec_path):
         argv += ["--model", spec["model"]]
     if spec.get("effort"):
         argv += ["--effort", spec["effort"]]
-        env["CLAUDE_CODE_EFFORT_LEVEL"] = spec["effort"]  # it outranks --effort, so one inherited can't win
     if spec.get("resume"):
         if not CLAUDE_SESSION_ID.fullmatch(str(spec["resume"])):
             return refuse_claude("This session id can't be passed to claude safely. Open a terminal and run "
@@ -6746,7 +6745,6 @@ def folder_trusted(path, trusted=None):
 
 
 CLAUDE_MODEL = "opus"     # the model sessions OpenClaudeSession opens start with: the latest Opus
-CLAUDE_EFFORT = "medium"  # and their effort level
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # A session name: letters (any language), digits, spaces, . _ -, starting with a letter or digit, so
 # claude can never read it as an option.
@@ -8564,10 +8562,10 @@ def open_claude_session(args, cancel=None, progress=None):
         raise BridgeError("To pick up an earlier conversation, list them with ListClaudeSessions (cwd set), let the "
                           "user pick one and pass its id as resume, instead of a /resume prompt. Nothing was opened.")
     model = args.get("model") or CLAUDE_MODEL
-    effort = args.get("effort") or CLAUDE_EFFORT
+    effort = args.get("effort")  # none: Claude Code's own (the user's saved level, else the model's default)
     if not isinstance(model, str) or not CLAUDE_MODEL_NAME.fullmatch(model):
         raise BridgeError("model must be a Claude Code model alias (such as opus or sonnet) or a model's full name.")
-    if effort not in CLAUDE_EFFORTS:
+    if effort is not None and effort not in CLAUDE_EFFORTS:
         raise BridgeError("effort must be one of " + ", ".join(CLAUDE_EFFORTS) + ".")
     notes = [" ".join([f"Created the folder {cwd}."] + starts)] if created else []
     trusted = folder_trusted(cwd)
@@ -8656,7 +8654,8 @@ def open_claude_session(args, cancel=None, progress=None):
     try:
         fd, spec = tempfile.mkstemp(prefix="nouez-claude-", suffix=".json", dir=claude_specs_folder(create=True))
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"cwd": cwd, "name": name, "prompt": prompt, "model": model, "effort": effort,
+            json.dump({"cwd": cwd, "name": name, "prompt": prompt, "model": model,
+                       **({"effort": effort} if effort else {}),
                        **({"resume": resume} if resume else {}),
                        **({"hidden": True} if hidden else {}),
                        **({"launch": launch} if launch else {})}, f)
@@ -8668,8 +8667,9 @@ def open_claude_session(args, cancel=None, progress=None):
         if launch:
             remove_file(os.path.join(launches_folder(), launch + ".json"))
         raise
+    effort_text = f"{effort} effort asked" if effort else "the effort Claude Code starts it at"
     out = " ".join(notes + [
-        f"Opened {how} in {cwd} running Claude Code ({model}, {effort} effort) with Remote Control, named \"{name}\". It is a "
+        f"Opened {how} in {cwd} running Claude Code ({model}, {effort_text}) with Remote Control, named \"{name}\". It is a "
         "normal session: its transcript is saved and it can be resumed later. It appears in the "
         "Claude app's session list under that name once it connects, in a few seconds."])
     if hidden:
@@ -16703,7 +16703,7 @@ def tool_schemas():
                 "create": {"type": "boolean", "description": "Create the folder if it doesn't exist (its parent must exist), with git init (unless inside a git repository) and a starter CLAUDE.md. Use when the user asks for a session in a new folder."},
                 "open_untrusted": {"type": "boolean", "description": "Open the window even though Claude Code hasn't been trusted in the folder, so the user can answer the trust question on the computer. Default false. Set it only when the user asks for that."},
                 "model": {"type": "string", "description": "Claude Code model alias or full name. Default: opus (the latest Opus). Set it only when the user asks for another model."},
-                "effort": {"type": "string", "enum": list(CLAUDE_EFFORTS), "description": "Effort level. Default: medium. Set it only when the user asks for another."},
+                "effort": {"type": "string", "enum": list(CLAUDE_EFFORTS), "description": "Effort level. Default: none passed, so Claude Code starts the session at its own (the user's saved level, else the model's default) and /effort can change it in the session; a CLAUDE_CODE_EFFORT_LEVEL the user set outranks both. Set it only when the user asks for a level."},
                 "name": {"type": "string", "description": "Session name, shown in the Claude app's session list: letters, digits, spaces, '.', '_' and '-', starting with a letter or digit, up to 64 characters. Default: the folder's name."},
                 "prompt": {"type": "string", "description": "Optional first message for the new session. Leave it out unless the user gave one."},
                 "resume": {"type": "string", "description": "Pick up an earlier conversation held in cwd instead of starting a new one: the session id the user picked from ListClaudeSessions' list for cwd (the transcript's file name without .jsonl). Use it when the user asks to resume or continue a session. It opens as a fork: a new conversation id with the whole history and a new Remote Control session; the original stays as it was, and the list marks which fork continued it. A prompt, if given, is sent to it as the next message."},
