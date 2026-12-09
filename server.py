@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.42.0"
+SERVER_VERSION = "0.42.1"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -3542,6 +3542,28 @@ def agy_events(path):
     return json_lines(path, lambda e: isinstance(e.get("event"), str), errors="replace")
 
 
+def agy_empty_reply(events):
+    """The error of a turn agy reported as a success with no reply, naming the permissions it turned
+    down when its events show them."""
+    denied = []
+    for e in events:
+        s = e.get("step_update") if e["event"] == "step_update" else None
+        info = s.get("tool_info") if isinstance(s, dict) and s.get("state") == "ERROR" else None
+        error = info.get("error") if isinstance(info, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        if isinstance(message, str) and "user denied permission" in message:
+            params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+            target = next((v for v in params.values() if isinstance(v, str)), "")
+            entry = _printable(_redacted(f"{info.get('name') or s.get('tool_name') or 'a tool'} {target}")).strip()[:200]
+            if entry not in denied:
+                denied.append(entry)
+    if not denied:
+        return "Antigravity ended the turn with no reply."
+    more = f" and {len(denied) - 3} more" if len(denied) > 3 else ""
+    return ("Antigravity ended the turn with no reply, after agy turned down a permission it can't ask "
+            f"for in a turn nouez runs: {'; '.join(denied[:3])}{more}.")
+
+
 def agy_turn(cid, turn_id, now=None, ids=None, memo=None):
     """A turn in the shape Codex gives one, or None if the consultant has no such turn. `ids` and
     `memo`: as agy_turn_usage takes them, from a caller that reads several turns."""
@@ -3581,6 +3603,11 @@ def agy_turn(cid, turn_id, now=None, ids=None, memo=None):
             turn["status"] = "interrupted"
             turn["error"] = {"message": f"Antigravity ended the turn at nouez's {AGY_TURN_LIMIT} limit "
                                         "(--print-timeout); the reply may be incomplete."}
+        elif not text.strip():
+            # agy can report success with no reply after a turn asked for a permission it can't ask about
+            # without a terminal (a read in .git, say): no review was given, so it isn't a completed one.
+            turn["status"] = "failed"
+            turn["error"] = {"message": agy_empty_reply(events)}
         # agy's duration_seconds and usage are totals for the whole agy conversation, so a turn's
         # time is from its start to its last event, and its tokens are what the totals grew by.
         try:
