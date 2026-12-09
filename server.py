@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.41.1"
+SERVER_VERSION = "0.42.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -15459,16 +15459,21 @@ def instructions_head():
 # and what to call; how each tool works is in its description. The review is tied to the diff being
 # committed, the critique to a choice the request leaves open, told by whether two sound
 # implementations would differ, not by the files touched; a goal with constraints ("make the
-# change") still leaves it.
+# change") still leaves it. The review, critique and bug hunt each say why, so Claude can judge a case
+# near the line (owner, 2026-12-08); the hand-out gives none, since "another model checks your search"
+# would contradict "instead of searching the web yourself".
 AUTO_CONSULT = (
     "Unless the user's own instructions say otherwise, also consult unasked:\n"
     "- before a commit whose diff changes behavior, even by one line, or is risky: a review of exactly "
     "what you will commit (revision=true when all uncommitted work goes in it; otherwise the staged diff "
-    "in the message), then commit after its verdict;\n"
+    "in the message), then commit after its verdict, since a reviewer on another model can catch what "
+    "you missed in your own diff;\n"
     "- before the first edit, when the request leaves you a consequential choice (two sound designs, "
     "formulas or rules would differ), constraints or not: a critique of your plan; build after its "
-    "verdict. Not when the request spells the change out;\n"
-    "- when a failure's cause isn't obvious after a first look: a bug hunt;\n"
+    "verdict, since the request left this choice to you and nobody has checked it. Not when the "
+    "request spells the change out;\n"
+    "- when a failure's cause isn't obvious after a first look: a bug hunt, since another reader may "
+    "see a cause your first guess hides;\n"
     "- for research across sources (instead of searching the web yourself), an audit spanning many "
     "files, or a consequential claim still uncertain: hand it out, for a short answer.\n"
     "Not for changes that leave behavior alone, whatever their size, or single lookups. Work that "

@@ -11,7 +11,7 @@ A Claude Code plugin for Windows. It lets you:
 
 - Windows, with [Python](https://www.python.org/downloads/windows/) 3.9 or later from python.org. `py -3 --version` should work in a terminal.
 - [Git](https://git-scm.com/downloads/win), which Claude Code uses to download the plugin.
-- [Claude Code](https://code.claude.com/docs/en/quickstart), signed in with a claude.ai account.
+- [Claude Code](https://code.claude.com/docs/en/quickstart) 2.1.296 or later, signed in with a claude.ai account. Older versions cut nouez's instructions to Claude short ([the limit](https://code.claude.com/docs/en/mcp#for-mcp-server-authors) was 2,048 characters before 2.1.296, and nouez's run to 2,222 with OpenCode and Codex or Antigravity installed). Check with `claude --version`. For a native install, run `claude update`; for a WinGet install, `winget upgrade Anthropic.ClaudeCode`.
 - For the phone: the Claude app on the same account, and a plan with [Remote Control](https://code.claude.com/docs/en/remote-control#requirements) (on Team and Enterprise plans, an Owner turns it on). The computer must be on, awake and signed in to Windows.
 - For second opinions: [Codex](https://learn.chatgpt.com/docs/codex/cli) or [Antigravity](https://antigravity.google/docs/cli-getting-started), installed and signed in.
 - To hand off coding: [OpenCode](https://opencode.ai), installed and set up. The phone needs none of the three.
@@ -24,7 +24,7 @@ A Claude Code plugin for Windows. It lets you:
    /plugin install nouez --marketplace jibarix/nouez
    ```
 
-   Confirm the marketplace, and choose to install it for you (user scope), so the phone gets nouez too. If `/nouez:setup` isn't offered afterwards, type `/reload-plugins`. Before Claude Code 2.1.275, type `/plugin marketplace add jibarix/nouez`, then `/plugin install nouez@nouez`.
+   Confirm the marketplace, and choose to install it for you (user scope), so the phone gets nouez too. If `/nouez:setup` isn't offered afterwards, type `/reload-plugins`.
 2. Type `/nouez:setup`. It shows what it would change and asks everything in one go: with the phone or consultants only, a status line if you have none, plugin auto-update, and your projects folder.
 3. With the phone, setup may open a Claude Code window once, for Claude Code's question about trusting the dispatcher's folder (and Remote Control's first-time question). Answer it there and say "done". Setup then makes the dispatcher start each time you sign in to Windows.
 4. In the Claude app, open the session on `dispatcher` and ask "Which sessions are open?"
