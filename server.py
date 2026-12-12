@@ -71,7 +71,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.42.1"
+SERVER_VERSION = "0.42.2"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -4755,7 +4755,8 @@ def send_opencode_message(rec, args, message, sender, owner_words, timeout, kind
         event["client"] = str(client)[:100]
     record_usage(event)
     mode = ("started a turn" + (f" on {model}" if model else " on the model OpenCode's settings choose")
-            + (f", variant {effort}" if effort else "") + "; model and effort apply to this message only")
+            + (f", variant {effort}" if effort else "") + "; a later send that names no model may stay on this one, so name the "
+            "model and variant on each send that needs them")
     if not timeout:
         return f"Delivered to {name} ({mode}, turn {turn_id}). {read_later(cid, turn_id)}"
     done, turn = wait_file_turn(cid, turn_id, timeout, cancel, progress_reporter(progress, name), read=opencode_turn)
@@ -4930,9 +4931,9 @@ register_ops("opencode", rank=0, find=lambda *a, **k: opencode_resolve(*a, **k),
              write_settings="OpenCode works with the user's own OpenCode settings",
              provider_help="opencode for OpenCode, which takes only kind write-code",
              provider_detail="An OpenCode consultant writes files and runs commands as the user's own OpenCode settings allow (nouez changes none), takes one message at a time, and gets its model and effort with each SendConsultantMessage.",
-             busy_name="OpenCode", per_turn="on OpenCode they apply to that message only",
-             message_model="OpenCode: provider/model, e.g. anthropic/claude-haiku-5-5, for this message only; default the user's OpenCode settings.",
-             message_effort="OpenCode: the model variant (--variant), for this message only.",
+             busy_name="OpenCode",
+             message_model="OpenCode: provider/model, e.g. anthropic/claude-haiku-5-5. Default: OpenCode's agent model if the user's settings set one, otherwise the session's last model (one named on an earlier send can carry over), otherwise the user's default; name it on each send that needs it.",
+             message_effort="OpenCode: the model variant (--variant), for this message; pass it on each send that needs it.",
              kind_help="write-code (writing code from a structure you wrote) goes only to an OpenCode consultant, which takes no other kind; its reply lists the files whose git status changed during the turn (edits by anyone) and its cost. It works in its own project: a path outside it is read or written only if the user's OpenCode settings allow that (otherwise refused), so put what it needs in the message or in its folder.",
              writer_family="For write-code, when the user names a family, pass family and a matching model as provider/model on the send.",
              writer_report="For write-code or a writer provider, it reports whether the writer is installed, recent turn costs when available, and how to start and address the writer.",
@@ -7788,9 +7789,34 @@ SECRET_PATTERNS = (
 )
 
 
+SECRET_KEY = re.compile(r"(?i)authorization|token|secret|passw|api[_-]?key|auth|cred")
+
+
+def _masked(value):
+    """A settings value with every header or env value, and every value under a key named like a
+    credential ("Authorization", "apiKey"), replaced by ***; the patterns can't see these once the
+    value is JSON ("Authorization": "Bearer ...")."""
+    if isinstance(value, dict):
+        shown = {}
+        for k, v in value.items():
+            if k in ("headers", "env") and isinstance(v, dict):
+                shown[k] = {name: "***" for name in v}
+            elif SECRET_KEY.search(str(k)) and isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                shown[k] = "***"
+            else:
+                shown[k] = _masked(v)
+                continue
+            if v:
+                _mark("hidden")
+        return shown
+    if isinstance(value, list):
+        return [_masked(v) for v in value]
+    return value
+
+
 def _redacted(value):
     """A command, its arguments or a URL with what looks like a credential in it shown as ***."""
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = value if isinstance(value, str) else json.dumps(_masked(value), ensure_ascii=False)
     before = text
     text = SECRET_PATTERNS[0].sub(r"\1***@", text)
     text = SECRET_PATTERNS[1].sub(r"\1***", text)
@@ -11789,7 +11815,8 @@ INPUT = r"(diff|patch|files?|changes|code|repo|commit|branch|input)"
 VERDICT_LABEL = re.compile(r"^[^A-Za-z]*((my|final|overall|the) )?verdict\b[^A-Za-z]*", re.I)
 EXPLICIT_VERDICTS = tuple((name, re.compile(pattern, re.I)) for name, pattern in (
     # in the same clause: "yes. But the changes..." is a yes, "approved with no changes" too
-    ("changes", r"(yes|go|approved?|ok(ay)?|lgtm)[\s,(\[\-–—]+(with|but|pending|after)\s+"
+    # "**Verdict: OK** with changes": Markdown around the word doesn't end the clause
+    ("changes", r"(yes|go|approved?|ok(ay)?|lgtm)[\s,(\[\-–—*_]+(with|but|pending|after)\s+"
                 r"((?!no\b|without\b)\w+\s+)?(changes|fixes|edits)\b"),
     ("yes", r"no\W+(further |more |other )?(changes|blockers?|issues|findings)\b"),
     ("incomplete", r"(incomplete|inconclusive|unknown|not (yet )?reviewed)\b"),
@@ -11810,7 +11837,8 @@ VERDICTS = (  # read from a whole first line without an explicit verdict; the fi
                            r"request changes)\b", re.I)),
     ("no", re.compile(r"\b(no[- ]go|not (ready|approved?|ok(ay)?)|blocked|block|reject(ed)?|"
                       r"do not (merge|ship|commit))\b|^\W*no\b", re.I)),
-    ("yes", re.compile(r"\b(go|ready|approved?|lgtm|ship it)\b|^\W*yes\b|^\W*ok(ay)?\W*$", re.I)),
+    # "go" only in capitals or opening the line: "Reviewed the Go implementation." gives no verdict
+    ("yes", re.compile(r"\b(ready|approved?|lgtm|ship it)\b|^\W*(yes|go)\b|^\W*ok(ay)?\W*$|(?-i:\bGO\b)", re.I)),
 )
 UNFINISHED = ("failed", "interrupted")
 VERDICT_LINES = 5  # the first non-empty lines of a reply a "Verdict:" line is looked for in
@@ -11820,22 +11848,29 @@ def verdict_of(reply, status="completed"):
     """yes, changes, no or incomplete, from a reply's first non-empty line, or None when it gives no
     verdict. A line starting "Verdict: ..." is read from the word after the label, so a caveat later
     ("Verdict: yes. I couldn't run the tests") doesn't change it. When the first line gives none
-    ("Reviewed commit abc."), a labelled line among the next VERDICT_LINES - 1 is read. A turn that
+    ("Reviewed commit abc."), a labelled line among the next VERDICT_LINES - 1 is read; one that isn't a
+    yes also overrides a yes read from an unlabelled first line ("Ready for another look." above
+    "Verdict: CHANGES"), so a stray word never approves what the labelled verdict rejects. A turn that
     failed or was interrupted is incomplete, whatever its text says."""
     if status in UNFINISHED:
         return "incomplete"
     lines = [line[:300] for line in (reply or "").splitlines() if line.strip()][:VERDICT_LINES]
+    provisional = None  # a yes from an unlabelled first line, kept unless a labelled line rejects
     for n, line in enumerate(lines):
         label = VERDICT_LABEL.match(line)
-        if label:
+        # a quoted line ("> Verdict: CHANGES", an earlier round's) doesn't override the first line's yes
+        if label and not (provisional and line.lstrip().startswith(">")):
             for name, pattern in EXPLICIT_VERDICTS:
                 if pattern.match(line, label.end()):
                     return name
         if n == 0:
             for name, pattern in VERDICTS:
                 if pattern.search(line):
-                    return name
-    return None
+                    if name != "yes":
+                        return name
+                    provisional = name
+                    break
+    return provisional
 
 
 FOOTER_LINE = re.compile(r"[*_]*(findings|resolved)[*_]*\s*:\s*[*_]*(.*?)[*_]*", re.I)
@@ -16539,10 +16574,9 @@ def tool_schemas():
     listed = ", and ".join(filter(None, [wording("listed_records", ", "), wording("listed_sessions")]))
     busy = and_list(ops["busy_name"] for _, ops in connected("busy_name"))
     delivery = "; ".join(filter(None, [wording("steer_help"), optional_text(busy, after=": one message at a time, so a send to a busy consultant is refused")]))
-    persistent = wording("per_turn")
     lifetime = ("model and effort change " + reader_consultant() + "'s model or reasoning effort from this message "
                 "on, keeping its context; they stay until changed, so pass the usual values again to go back"
-                + optional_text(persistent, " (", ")") + ". ") if reader else ""
+                + ". ") if reader else ""
     examples = wording("model_example", "; ")
     effort = wording("effort_name", " or ")
     score_description = optional_text(and_list(aa_creators()), "; and, with the user's key, Artificial Analysis Intelligence Index scores for ",
@@ -20330,9 +20364,19 @@ def script_paths_report(settings):
         with open(claude_state_file(), encoding="utf-8") as f:
             server = (json.load(f).get("mcpServers") or {}).get("consultants")
         if isinstance(server, dict) and plugin_marker():
-            return None, ("Claude Code runs nouez twice: as the plugin and as a clone registered as `consultants`, "
-                          "so each session has both sets of tools. Remove the clone's: "
-                          "`claude mcp remove --scope user consultants`.")
+            # as setup does: only a registration that runs a clone of nouez is one to remove, and the
+            # variables it sets, which the plugin won't get, are named first
+            clone = clone_registered()
+            if clone:
+                env = clone_env_note()
+                return None, ("Claude Code runs nouez twice: as the plugin and as a clone registered as "
+                              "`consultants`, so each session has both sets of tools. Remove the clone's: "
+                              "`claude mcp remove --scope user consultants`." + (" " + env if env else ""))
+            if clone is None:
+                return None, ("Claude Code's user-level `consultants` registration may be a clone of nouez beside "
+                              "the plugin, but doctor couldn't tell which script it runs, so check it before "
+                              "removing it.")
+            server = None  # another program's server under that name: not nouez's to report on
         if isinstance(server, dict):
             places += [("the `consultants` registration", a) for a in server.get("args") or []
                        if isinstance(a, str) and os.path.basename(a.replace("\\", "/")) == "server.py"]
