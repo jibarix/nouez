@@ -2,10 +2,9 @@
 connectors for, each optional, and open, list and close Claude Code sessions.
 
 Tools
-  StartConsultant        reuse the repo's consultant, or start a read-only one (the first connector,
-                         in their order, whose CLI is installed)
+  StartConsultant        reuse or start a consultant (read-only by default, write-code on request)
   ListConsultants        each connector's consultants and live sessions
-  SendConsultantMessage  send a message to a read-only consultant and return its reply
+  SendConsultantMessage  send a message to a consultant and return its reply
   GetConsultantReply     read (or wait for) a reply sent with wait=0
   GetConsultantHistory   a consultant's recent turns
   StopConsultant         stop a consultant that StartConsultant started
@@ -71,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.42.2"
+SERVER_VERSION = "0.43.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -144,8 +143,8 @@ class Cancelled(Exception):
     pass
 
 
-# One per harness nouez connects. `writes`: it takes write-code only, and the read-only kinds go
-# to the others.
+# One per harness nouez connects. `writes` means write-code ONLY. The others start
+# readers by default and can also start writers on explicit request.
 Connector = collections.namedtuple("Connector", "id title writes")
 # The connectors, each declared in its own section (register_connector), in the order each one gives:
 # the order picks and lists rely on to break ties, never the order files are discovered in.
@@ -245,14 +244,16 @@ RECENT_SAVED_THREADS = 50  # how far back to look when Codex's index can't answe
 SAVED_PAGE = 100  # sessions on each page of Codex's index that saved_summaries asks for
 SAVED_PAGES = 20  # pages at most: 2,000 sessions not archived, about a second at worst
 WAITER_RETRIES = 3  # connection failures in a row the waiter rides out (a daemon restart, say)
-BRIDGE_SOURCE = "nouez"  # threadSource tag on sessions started by StartConsultant
+BRIDGE_SOURCE = "nouez"  # threadSource tags persist across daemon unloads and MCP reconnects
+WRITER_SOURCE = "nouez-write-code"
 CLIENT_NAME = "nouez"  # the clientInfo name nouez gives Codex, which Codex records as a session's originator
 SANDBOX = "read-only"
 # How Codex 0.160.1 reports a session whose history isn't written yet: before the first
 # message (titled or not), and in the moment the first turn's rollout file is created.
 NO_HISTORY_ERRORS = ("not materialized", "missing source rollout", "no rollout found", "is empty",
                      "list_turns is not supported yet")
-_bridge_turns = set()  # turns this server started (read-only), which a later message may steer
+_fresh_writer_sandboxes = {}  # thread/start's answer until a new writer can be resumed
+_bridge_turns = set()  # turns this server started, which a later message may steer
 _delivered = {}  # turn id -> the texts this server delivered to it (started or steered), for repeats
 _live_turns = {}  # turn id -> thread id: each turn this server started or steered, until nouez/idle sees it end
 _update_noted = set()  # latest Codex versions StartConsultant has already told about
@@ -491,7 +492,11 @@ def short_name(thread):
 
 
 def is_bridge(thread):
-    return thread.get("threadSource") == BRIDGE_SOURCE
+    return thread.get("threadSource") in (BRIDGE_SOURCE, WRITER_SOURCE)
+
+
+def codex_writer(thread):
+    return thread.get("threadSource") == WRITER_SOURCE
 
 
 def status_label(thread):
@@ -700,24 +705,119 @@ def addons_off(client, cwd):
     return over
 
 
+def codex_writer_start_config(client, cwd):
+    """Keep thread/start from recording trust when configured permissions already allow writes."""
+    try:
+        cfg = client.request("config/read", {"cwd": cwd})["config"]
+        mode, profile, projects = cfg.get("sandbox_mode"), cfg.get("default_permissions"), cfg.get("projects")
+        if projects is None:
+            projects = {}
+        if (mode not in (None, "read-only", "workspace-write", "danger-full-access")
+                or profile is not None and (not isinstance(profile, str) or not profile.strip())
+                or not isinstance(projects, dict)
+                or any(not isinstance(path, str) or not isinstance(entry, dict)
+                       or entry.get("trust_level") not in (None, "trusted", "untrusted")
+                       for path, entry in projects.items())):
+            raise ValueError
+    except (BridgeError, OSError, AttributeError, KeyError, TypeError, ValueError):
+        raise BridgeError("Couldn't read or verify Codex's permissions and project trust. "
+                          "No writer was started.") from None
+    if mode in (None, "read-only") and profile is None:
+        return None  # An explicit trust decision would change Codex's default sandbox.
+
+    # Codex 0.177.3 looks up cwd before the main Git checkout, canonical before original.
+    # Its Windows keys fold ASCII only. Even an entry without a decision shadows later keys.
+    fold = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz") if os.name == "nt" else {}
+    root, _ = trust_key(cwd)
+    if root and not os.path.isdir(os.path.join(root, ".git")):
+        root = None  # Codex doesn't look a submodule's root up, only cwd
+    keys = (p.translate(fold) for path in (cwd, root) if path for p in (os.path.realpath(path), path))
+    for key in keys:
+        match = key if key in projects else min((p for p in projects if p.translate(fold) == key), default=None)
+        if match is not None:
+            if projects[match].get("trust_level") is not None:
+                return None
+            break
+    return {"projects": {cwd.translate(fold): {"trust_level": "untrusted"}}}
+
+
+def codex_windows_backend(cfg):
+    """Windows sandbox selections Codex understands, including its older feature names."""
+    windows = cfg.get("windows") or {}
+    mode = windows.get("sandbox")
+    if mode is not None:
+        return mode in ("elevated", "unelevated", "mxc")
+    features = cfg.get("features") or {}
+    return any(features.get(k) is True for k in ("elevated_windows_sandbox", "experimental_windows_sandbox",
+                                                 "enable_experimental_windows_sandbox"))
+
+
+def codex_writer_access(client, cwd, sandbox):
+    """(request workspaceWrite on the next turn, explanation). None means the
+    effective permissions can't be verified. A wider policy is never replaced. A read-only *default*
+    is distinct from an explicit mode/profile or a managed restriction."""
+    kind = sandbox.get("type") if isinstance(sandbox, dict) else None
+    if kind == "workspaceWrite":
+        network = "with network" if sandbox.get("networkAccess") else "without network"
+        return False, f"Codex already allows workspace writes {network}. Its permissions stay in effect."
+    if kind == "dangerFullAccess":
+        return False, "Codex already allows full access, including writes outside the project and network access."
+    if kind == "externalSandbox":
+        return False, "Codex uses an external sandbox. It decides which edits and commands can run."
+    if kind != "readOnly" or not cwd:
+        return None, "Codex didn't report a known sandbox. Writer permissions couldn't be verified."
+    # config/read gives settings, not the fallback selected from the project's trust.
+    # The allowlists are separate. Never quote configuration values or errors to the caller.
+    try:
+        cfg = client.request("config/read", {"cwd": cwd})["config"]
+        requirements = client.request("configRequirements/read", {})["requirements"]
+        if requirements is None:
+            requirements = {}
+        modes = requirements.get("allowedSandboxModes")
+        profiles = requirements.get("allowedPermissionProfiles")
+        backend = os.name != "nt" or codex_windows_backend(cfg)
+        if modes is not None and not isinstance(modes, list):
+            return None, "Can't verify Codex's allowed sandbox modes. No workspace access requested."
+        if (modes is not None and "workspace-write" not in modes
+                or profiles is not None and profiles.get(":workspace") is not True
+                or requirements.get("defaultPermissions") is not None):
+            return (False if backend else None), "Can't edit. Managed Codex policy keeps this writer read-only."
+        if cfg.get("sandbox_mode") == "read-only" or cfg.get("default_permissions") is not None:
+            return (False if backend else None), "Can't edit. The configured Codex sandbox or permission profile is read-only."
+        if not backend:
+            return None, "Can't edit. Windows sandboxing is disabled or unconfirmed. No workspace access requested."
+        if cfg.get("sandbox_mode") is not None or sandbox.get("networkAccess"):
+            return False, "Can't edit. Codex returned a non-default read-only sandbox. Its permissions stay in effect."
+    except (BridgeError, OSError, AttributeError, KeyError, TypeError):
+        return None, "Can't verify Codex settings or managed policy. No workspace access requested."
+    return True, "Writer turns request edits in the project and temporary folders, without sandbox network access."
+
+
 def ensure_loaded(client, thread):
     """(Re)load the session. Always resume rather than trust the loaded snapshot, which can go
     stale if the daemon unloads it meanwhile. Resume keeps its saved sandbox and approval policy;
-    a consultant's add-ons are switched off again each time (addons_off), as they may have been
+    a reader's add-ons are switched off again each time (addons_off), as they may have been
     turned on since, or the session started before nouez switched them off."""
     resumed = {}
-    params = {"threadId": thread["id"], "excludeTurns": True, "config": addons_off(client, thread.get("cwd"))}
+    params = {"threadId": thread["id"], "excludeTurns": True}
+    if not codex_writer(thread):
+        params["config"] = addons_off(client, thread.get("cwd"))
     try:
         resumed = client.request("thread/resume", params) or {}
+        sandbox = resumed.get("sandbox")
+        if thread["id"] in _fresh_writer_sandboxes and sandbox:
+            _fresh_writer_sandboxes[thread["id"]] = sandbox
     except BridgeError as e:
         # A session with no history can't be resumed; it is the freshly started, still-loaded one.
         if not any(s in str(e) for s in NO_HISTORY_ERRORS):
             raise
+        sandbox = _fresh_writer_sandboxes.get(thread["id"])
     thread["_loaded"] = True
     # The model and effort its next turn runs on, if the daemon said.
     for key in ("model", "reasoningEffort"):
         if resumed.get(key):
             thread[key] = resumed[key]
+    return sandbox
 
 
 def list_turns(client, thread_id, limit, full=False):
@@ -1179,12 +1279,12 @@ def with_disk_look(client, threads, root=None, eligible=None):
     return threads + [t for t in load_consultants(client, root=root, fast=False) if t["id"] not in known]
 
 
-def repo_consultants(client, cwd):
+def repo_consultants(client, cwd, writer=False):
     root = repo_root(cwd)
     # The disk look also runs when the index holds only a neighbouring folder's consultant (outside git).
     # Likewise when it holds only extras, which are never reused.
     threads = with_disk_look(client, load_consultants(client, root=root), root,
-                             lambda t: same_project(t, cwd) and not is_extra("codex", t))
+                             lambda t: codex_writer(t) == writer and same_project(t, cwd) and not is_extra("codex", t))
     return root, [t for t in threads if in_repo(t, root)]
 
 
@@ -1239,19 +1339,19 @@ def codex_turn_hint(turn, reply):
 
 
 def start_codex_consultant(args, cwd):
+    writer = args.get("kind") == "write-code"
     if not codex_installed():
         other = next((p for p in PROVIDERS if p != "codex" and p in CONNECTOR_OPS and CONNECTOR_OPS[p]["installed"]()),
                      None)  # another registered read-only connector that is installed
         raise BridgeError("Codex isn't installed: `codex` isn't on PATH."
                           + (f" {PROVIDER_TITLES[other]} is: pass provider {other}, or leave provider out."
-                             if other else " `server.py doctor` checks the setup."))
+                             if other and not writer else " `server.py doctor` checks the setup."))
     if args.get("effort") not in (None, ""):
         raise BridgeError(wording("start_effort_note") + "For a Codex consultant, pass "
                           "effort with SendConsultantMessage (or leave both out for nouez's pick). "
                           "Nothing was started.")
-    # Codex consultants audit, validate and research; they never edit. No terminal is attached to
-    # answer approval prompts, so never ask; the read-only sandbox is the limit.
-    params = {"cwd": cwd, "sandbox": SANDBOX, "approvalPolicy": "never", "threadSource": BRIDGE_SOURCE}
+    # No terminal can answer approvals. Codex selects a writer's sandbox and configured add-ons.
+    params = {"cwd": cwd, "approvalPolicy": "never", "threadSource": WRITER_SOURCE if writer else BRIDGE_SOURCE}
     if args.get("model"):
         params["model"] = args["model"]
     if args.get("instructions"):
@@ -1263,16 +1363,28 @@ def start_codex_consultant(args, cwd):
     with contextlib.closing(CodexClient()) as client:
         if not new:
             # Reuse before starting: a consultant already in this repo keeps its context, and a
-            # duplicate splits the conversation across sessions. Only our own sessions are reused:
-            # they were created read-only, while a user's session keeps the user's permissions.
-            root, found = repo_consultants(client, cwd)
-            existing = reuse_order("codex", [t for t in found if is_bridge(t) and same_project(t, cwd)])
+            # duplicate splits the conversation across sessions. A writer never becomes a reader.
+            root, found = repo_consultants(client, cwd, writer)
+            existing = reuse_order("codex", [t for t in found if is_bridge(t) and codex_writer(t) == writer
+                                             and same_project(t, cwd)])
             users = [t for t in found if not is_bridge(t)]
         if existing:
             thread = existing[0]
+            if writer:
+                with send_lock(thread["id"]), codex_lock(thread["id"]):
+                    sandbox = ensure_loaded(client, thread)
             recent = list_turns(client, thread["id"], REPLY_LOOKBACK)
         else:
-            thread = client.request("thread/start", {**params, "config": addons_off(client, cwd)})["thread"]
+            if writer:
+                config = codex_writer_start_config(client, cwd)
+                if config:
+                    params["config"] = config
+            else:
+                params.update({"sandbox": SANDBOX, "config": addons_off(client, cwd)})
+            started = client.request("thread/start", params)
+            thread = started["thread"]
+            if writer:
+                sandbox = _fresh_writer_sandboxes[thread["id"]] = started.get("sandbox")
             unmarked = mark_extra(thread["id"]) if new else None
             if unmarked:
                 title_note = (f"It couldn't be marked as a separate consultant ({unmarked}), so StartConsultant "
@@ -1283,6 +1395,12 @@ def start_codex_consultant(args, cwd):
                 except Exception as e:  # the thread exists either way: an error here mustn't lose it
                     title_note = " ".join(n for n in (title_note, f"Its title couldn't be set ({e}); it works "
                                                                   "without one.") if n)
+        access, send_note = "", "Send it work with SendConsultantMessage."
+        if writer:
+            grant, why = codex_writer_access(client, thread.get("cwd") or cwd, sandbox)
+            if grant is None or (not grant and sandbox.get("type") == "readOnly"):
+                send_note = "This writer has no verified editing access."
+            access = f"    write-code: {why} No approval prompts.\n"
         notice = "\n".join(n for n in (title_note, safe_nouez_update_notice(), update_notice(client.info)) if n)
 
     name = short_name(thread)
@@ -1297,9 +1415,9 @@ def start_codex_consultant(args, cwd):
             f"    id: {thread['id']}\n"
             f"    cwd: {thread.get('cwd')}\n"
             f"    model: {thread.get('model')} ({thread.get('modelProvider')})\n"
-            f"    sandbox: {SANDBOX}\n"
-            + (extra_note() if new and not unmarked else "")
-            + "Send it work with SendConsultantMessage."
+            + (access if writer else f"    sandbox: {SANDBOX}\n")
+            + (extra_note(writer) if new and not unmarked else "")
+            + send_note
             + user_note
             + (f"\n{notice}" if notice else "")
         )
@@ -1313,13 +1431,14 @@ def start_codex_consultant(args, cwd):
     return (
         f"Using {name}, which already works in {root}; nothing new was started.\n"
         + format_threads([thread]) + "\n"
+        + access
         + history
         + (f"Ignored {', '.join(ignored)}: they apply only to a new session (new=true).\n" if ignored else "")
         + ("To change this consultant's model and keep its context, pass model to SendConsultantMessage.\n"
            if "model" in ignored else "")
         + ("To give this consultant new standing instructions and keep its context, send them as a "
            "message with SendConsultantMessage.\n" if "instructions" in ignored else "")
-        + "Send it work with SendConsultantMessage."
+        + send_note
         + (f"\nOther consultants in this repo:\n{format_threads(others)}" if others else "")
         + user_note
         + reuse_advice()
@@ -1344,8 +1463,9 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
         thread = resolve(client, to)
         tid, name = thread["id"], short_name(thread)
         if not is_bridge(thread):
-            # Our consultants are read-only; any other session may be able to edit files.
             raise not_ours(name, thread)
+        writer = codex_writer(thread)
+        check_consultant_kind("codex", name, writer, kind, args)
         stamp, _, digest = revision_for(args, thread.get("cwd")) if want_revision else ("", b"", "")
         routed, usage, family, focus = None, {}, model_family(args), pick_focus(args)
         text =f"[Message from {sender} via the consultants bridge]\n{stamp}\n{message}"
@@ -1353,11 +1473,22 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
             check_cancel(cancel)
             # A stop in another session may have come first, or a change of its model.
             live = fresh_thread(client, thread) or {}
-            ensure_loaded(client, thread)
+            if not is_bridge(live) or codex_writer(live) != writer:
+                raise not_ours(name, live)
+            sandbox = ensure_loaded(client, thread)
             current = latest_turn(client, tid)
             if blind and current:
                 raise BridgeError(NOT_BLIND.format(name=name))
             busy = bool(current) and current.get("status") == "inProgress"
+            access, workspace_write = "", False
+            if writer:
+                if busy:
+                    access = " The running writer keeps its current permissions."
+                else:
+                    workspace_write, why = codex_writer_access(client, live.get("cwd"), sandbox)
+                    if workspace_write is None:
+                        raise BridgeError(f"{name}: {why} Nothing was sent.")
+                    access = " " + why
             # A message added to a running turn keeps that turn's settings and has its quota already: no
             # pick and no usage read before it goes, so a steer never waits for one. A new turn's usage is
             # read here, under the lock, so a send that waited for another turn sees what that one left.
@@ -1414,7 +1545,7 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
                     f"its {' or '.join(overrides)}. Nothing was sent. Read that turn's reply with "
                     f"GetConsultantReply first, then send again; or send now without "
                     f"{' and '.join(overrides)} to add the message to the running turn.")
-            # Steer only a turn nouez started, which runs read-only: one typed in a terminal (codex resume) may run
+            # Steer only a turn nouez started: one typed in a terminal (codex resume) may run
             # with whatever permissions the user set there. Only nouez's own record of the exact turn
             # counts: a turn's text proves nothing, since a message typed in a terminal can start with
             # the same header, and a root only shows shared ancestry. After a restart the record is
@@ -1422,10 +1553,8 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
             elif busy and current["id"] not in _bridge_turns:
                 raise BridgeError(
                     f"{name} is working on turn {current['id']}, which this nouez server didn't start "
-                    "(it was typed in its terminal, or started before the server restarted), so it may not be "
-                    "read-only. Nothing was sent. Wait for that turn to end "
-                    f"(GetConsultantReply with turn_id {current['id']}), then send again: a new turn runs "
-                    "read-only.")
+                    "(it was typed in its terminal, or started before the server restarted). Nothing was sent. "
+                    f"Wait for that turn to end (GetConsultantReply with turn_id {current['id']}), then send again.")
             elif busy:
                 # Session is mid-turn: steer the running turn instead of queueing a new one. A review
                 # round is marked steered first, so its brief is never sent as a second opinion's whole
@@ -1456,13 +1585,17 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
                 recent = list_turns(client, tid, 20) if kind in REVIEW_ROUND_KINDS else []
                 chain = next_review_round(tid, name, thread.get("cwd"), kind, recent, follow=follow_chain)
                 # Codex keeps a turn's model and effort for the session's later turns too.
-                # A consultant is read-only on every turn, even if its permissions were changed in the
-                # user's own terminal; Codex keeps these for later turns.
-                policy = {"sandboxPolicy": {"type": "readOnly"}, "approvalPolicy": "never"}
+                # Reassert read-only even after a terminal changed the session's permissions.
+                policy = {"approvalPolicy": "never"}
+                if writer and workspace_write:
+                    policy.update({"sandboxPolicy": {"type": "workspaceWrite"}})
+                elif not writer:
+                    policy.update({"sandboxPolicy": {"type": "readOnly"}})
                 check_cancel(cancel)  # after the reads above: the last point before delivery
                 started = client.request("turn/start", {"threadId": tid, "input": [{"type": "text", "text": text}],
                                                         **overrides, **policy})
                 turn_id, mode = started["turn"]["id"], "started a new turn"
+                _fresh_writer_sandboxes.pop(tid, None)
                 _bridge_turns.add(turn_id)
                 _delivered.setdefault(turn_id, set()).add(text)
                 _live_turns[turn_id] = tid
@@ -1495,7 +1628,7 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
                 "footer": bool(footer_request(kind)) or None, "routed": bool(routed and overrides) or None,
                 "base": args.get("base"), "patch": patch_digest(digest), **usage_snapshot({"codex": client})})
         if not timeout:
-            return f"Delivered to {name} ({mode}, turn {turn_id}). {read_later(tid, turn_id)}{quota}"
+            return f"Delivered to {name} ({mode}, turn {turn_id}).{access} {read_later(tid, turn_id)}{quota}"
         try:
             sent = turn_id
             done, turn_id, turn = wait_for_turn(client, tid, turn_id, timeout, cancel, text,
@@ -1503,7 +1636,7 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
         except (BridgeError, OSError) as e:
             # The message is already in the session; a plain error would invite a resend.
             raise BridgeError(f"Delivered to {name} ({mode}, turn {turn_id}), but waiting for the reply "
-                              f"failed: {e} Don't send the message again; read the reply with "
+                              f"failed: {e}{access} Don't send the message again; read the reply with "
                               f"GetConsultantReply (turn_id {turn_id}).") from None
         if done:
             note = record_reply(tid, name, turn, asked=origin_turn(turn, sent))
@@ -1513,11 +1646,11 @@ def codex_send(to, args, message, sender, owner_words, timeout, kind, reason, ca
                        + (f", and the turn kept its {' and '.join(overrides)}" if overrides else "") + ".)"
                        if repeat else f"\n\n({name} now runs on {settings} until changed{picked}.)" if overrides
                        else f"\n\n({name} runs on {now_on}.)" if now_on else "")
-            return format_turn(name, turn) + changed + note + quota
+            return format_turn(name, turn, writer=writer) + changed + note + quota + access
         return still_working(
             name, turn_id, turn,
             f"Delivered ({mode}), but no reply within {timeout:.0f}s. Don't send the message again. "
-            f"{read_later(tid, turn_id)}{quota}")
+            f"{read_later(tid, turn_id)}{quota}{access}")
 
 
 def origin_turn(turn, asked):
@@ -1561,7 +1694,7 @@ def codex_reply(to, args, timeout, offset, cancel, progress):
         note = record_reply(tid, name, turn, asked=origin_turn(turn, asked))
         if offset:
             return reply_part(name, turn, offset, carried)
-        out = carried + format_turn(name, turn) + note
+        out = carried + format_turn(name, turn, writer=codex_writer(thread)) + note
         latest = latest_turn(client, tid)
         if turn["status"] == "interrupted" and latest and latest["id"] != turn["id"]:
             out += (f"\nA later turn exists ({latest['id']}, {latest['status']}). If your message "
@@ -1590,13 +1723,18 @@ def codex_source_review(original):
         thread = resolve(client, original)
         if not is_bridge(thread):
             raise not_ours(short_name(thread), thread)
+        if codex_writer(thread):
+            raise BridgeError("A blind second opinion needs a read-only first consultant. Nothing was sent.")
         recent = list_turns(client, thread["id"], 10)
     return thread["id"], short_name(thread), recent
 
 
 def codex_pin(to):
     with contextlib.closing(CodexClient()) as client:
-        return resolve(client, to)["id"]
+        thread = resolve(client, to)
+        if codex_writer(thread):
+            raise BridgeError("A blind second opinion needs a read-only second consultant. Nothing was sent.")
+        return thread["id"]
 
 
 # No rank: Codex is the fallback, and its operations take the address, not a record.
@@ -1704,6 +1842,7 @@ def codex_stop(to, turn_only, cancel):
                 return f"Ended {name}'s running turn ({turn[0]}); {name} takes the next message as usual."
             check_cancel(cancel)
             client.request("thread/archive", {"threadId": thread["id"]})
+            _fresh_writer_sandboxes.pop(thread["id"], None)
     note = "" if not turn else " Ended its running turn." if turn[1] else " Its turn had just finished."
     return (f"Stopped {name} (archived).{note} To bring it back: codex unarchive {thread['id']}, "
             f"then codex resume {thread['id']}.")
@@ -2064,7 +2203,7 @@ def codex_weekly(entry, counts, week):
     """Add a Codex session file's output of one week (`counts`, as scan_codex_file keeps them in its
     `entry`) to that week's totals `week` (weekly_tokens'): nouez's consultants' ("consultants") apart
     from the user's own sessions' ("codex")."""
-    key = "consultants" if entry.get("source") in (BRIDGE_SOURCE, WORKING_SOURCE) else "codex"
+    key = "consultants" if entry.get("source") in (BRIDGE_SOURCE, WRITER_SOURCE, WORKING_SOURCE) else "codex"
     week[key] = week.get(key, 0) + counts.get("out", 0)
 
 
@@ -2177,7 +2316,7 @@ def codex_sweep(now, events, close):
     if codex_installed():
         try:
             with contextlib.closing(CodexClient(timeout=30, start=False)) as client:
-                threads = [t for t in load_consultants(client) if is_bridge(t) and not archived(t)]
+                threads = [t for t in load_consultants(client) if is_bridge(t) and not codex_writer(t) and not archived(t)]
                 mains = project_mains("codex", threads)
                 rest = [t for t in threads if t["id"] not in mains]
                 latest = codex_overview_turns(client, rest)
@@ -2235,7 +2374,7 @@ def codex_thread_row(t):
     if not (is_bridge(t) or is_leftover(t)):
         return None
     return {"provider": "codex", "id": t["id"], "name": short_name(t), "cwd": t.get("cwd") or "",
-            "leftover": is_leftover(t),
+            "leftover": is_leftover(t), "writer": codex_writer(t),
             "model": t.get("model"), "effort": t.get("reasoningEffort"),
             "busy": (t.get("status") or {}).get("type") == "active",
             "updated": number(t.get("updatedAt")) or 0}
@@ -2341,7 +2480,7 @@ def codex_wait(thread_id, turn_id):
         if not done:
             print_unfinished(name, tid, turn_id, turn, stall)
             return 0
-        print_finished(name, tid, f"thread {tid}", turn_id, turn, origin_turn(turn, asked))
+        print_finished(name, tid, f"thread {tid}", turn_id, turn, origin_turn(turn, asked), writer=codex_writer(thread))
         notes = []
         if turn_id != asked:
             notes.append(f"Turn {asked} was interrupted and Codex carried it on as turn {turn_id}, "
@@ -2406,42 +2545,42 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
              # Codex's rows of the model card for each kind, each (its group, its place in the kind's table, model,
              # effort, why): see kind_picks.
              picks={
-                 "quick-check": ((2, 1, 'gpt-6.2-astra', 'low', "the strongest Codex model, at a quick check's level"),
+                 "quick-check": ((2, 2, 'gpt-6.3-astra', 'low', "the strongest Codex model, at a quick check's level"),
                                  (3, 3, 'gpt-6.2-sol', 'low', "used when Astra isn't offered")),
-                 "re-check": ((1, 1, 'gpt-6.2-astra', 'medium', 'checking named fixes needs less than a first review'),
+                 "re-check": ((1, 1, 'gpt-6.3-astra', 'medium', 'checking named fixes needs less than a first review'),
                               (3, 3, 'gpt-6.2-sol', 'medium', "used when Astra isn't offered")),
-                 "review": ((1, 0, 'gpt-6.2-astra', 'high', 'the strongest Codex model; it runs git and the tests itself'),
+                 "review": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model; it runs git and the tests itself'),
                             (2, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
-                 "bug-hunt": ((1, 0, 'gpt-6.2-astra', 'high', 'the strongest Codex model; it can run the failing test'),
+                 "bug-hunt": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model; it can run the failing test'),
                               (2, 1, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
-                 "draft": ((1, 1, 'gpt-6.2-astra', 'high', 'the strongest Codex model; it can read the code and run the tests; measured at max, sent at high'),
+                 "draft": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model; it can read the code and run the tests; measured at max, sent at high'),
                            (2, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered; measured at max, sent at high")),
-                 "fact-check": ((2, 2, 'gpt-6.2-astra', 'high', "it knows the most, but guesses more often when it doesn't; measured at max, sent at high"),),
-                 "research": ((1, 0, 'gpt-6.2-astra', 'high', 'the strongest Codex model, with web search and page reading'),),
-                 "plan-critique": ((1, 1, 'gpt-6.2-astra', 'high', 'ask it about premises outright: it pushes back less often; measured at max, sent at high'),),
+                 "fact-check": ((3, 3, 'gpt-6.3-astra', 'high', 'a strong model for facts; measured at max, sent at high'),),
+                 "research": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model, with web search and page reading'),),
+                 "plan-critique": ((1, 1, 'gpt-6.3-astra', 'high', 'ask it about premises outright: it pushes back less often; measured at max, sent at high'),),
                  "other": ((1, 0, None, None, "the provider's default model"),),
              },
              # Its models' rows of the card for each topic and task, {name: {model: (group, the effort it was
              # measured at)}}: see measure_groups. Groups only, never a score.
              measures={
-                 "finance": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
-                 "strategy": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
-                 "legal": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "medical": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "engineering": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
-                 "economics": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "terminal": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
-                 "long-pdf": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (1, 'max')},
-                 "analysis": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "workflows": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "code": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
-                 "hard-reasoning": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "medical-records": {'gpt-6.2-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "science-terminal": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "physics": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (4, 'max')},
-                 "legal-drafting": {'gpt-6.2-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
-                 "knowledge-work": {'gpt-6.2-astra': (3, 'max'), 'gpt-6.2-sol': (4, 'max')},
-                 "codebase-questions": {'gpt-6.2-astra': (4, 'max'), 'gpt-6.2-sol': (5, 'max')},
+                 "finance": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "strategy": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "legal": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "medical": {'gpt-6.2-sol': (3, 'max')},
+                 "engineering": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "economics": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "terminal": {'gpt-6.2-sol': (2, 'max')},
+                 "long-pdf": {'gpt-6.2-sol': (1, 'max'), 'gpt-6.3-astra': (1, 'max')},
+                 "analysis": {'gpt-6.2-sol': (2, 'max')},
+                 "workflows": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "code": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "hard-reasoning": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "medical-records": {'gpt-6.2-sol': (2, 'max')},
+                 "science-terminal": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "physics": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "legal-drafting": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "knowledge-work": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "codebase-questions": {'gpt-6.3-astra': (4, 'max'), 'gpt-6.2-sol': (5, 'max')},
              },
              # Its own processes on the sessions page, its lines of NouezStatus's usage, and its consultants, which
              # are live sessions: listed over what its status_usage left open, each one's row made from the session.
@@ -2457,10 +2596,10 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
              feed_open=lambda on_spawn: CodexClient(on_spawn=on_spawn),
              feed_list=lambda client, details: codex_feed_list(client, details),
              feed_turn=lambda client, row: codex_feed_turn(client, row),
-             cli="codex", cli_label="the Codex CLI", ask='"ask Codex"',
+             cli="codex", ask='"ask Codex"',
              start_primary="Codex when the codex CLI is installed",
              start_model="a Codex model", model_default="the user's Codex config",
-             start_detail="A Codex consultant runs on the local Codex app-server daemon in a read-only sandbox: it can read files and run read-only commands for auditing, validation and research; the result says so if the codex CLI or the daemon is behind the latest Codex release.",
+             start_detail="Codex runs on its local app-server daemon. A reader runs commands in the read-only sandbox with add-ons off. A writer can request project and temporary folder writes without network on a turn when the folder defaults to read-only. Explicit restrictions stand. The result says if the CLI or daemon is behind the latest release.",
              user_sessions="Codex sessions the user opened are never reused: nouez messages only consultants it started.",
              title_help=" (shown in Codex for a Codex one)", provider_help="codex",
              effort_refusal="Refused for a Codex consultant: pass its effort with SendConsultantMessage.",
@@ -2474,7 +2613,7 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
              usage_before="the Codex subscription",
              usage_read="though reading Codex's usage starts the Codex daemon when it isn't running",
              list_sessions=lambda include, root: codex_list_sessions(include, root),
-             turn_hint=lambda turn, reply: codex_turn_hint(turn, reply), model_id_example="gpt-6.2-astra",
+             turn_hint=lambda turn, reply: codex_turn_hint(turn, reply), model_id_example="gpt-6.3-astra",
              # The model families it offers (whose benchmark rows ConsultantBudget shows), and ListConsultants'
              # lines for its sessions that aren't nouez's consultants.
              families={"gpt": "OpenAI"},
@@ -2485,7 +2624,7 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
 # A consultant on Google's Antigravity CLI (`agy`). Each message runs one `agy` process in print
 # mode, detached, so the turn outlives the call and the MCP server: the message goes in on stdin
 # (no command line limit), the NDJSON events go to a file, and the next message continues the
-# same agy conversation with --conversation. Every turn carries AGY_READ_ONLY. nouez keeps, under
+# same agy conversation with --conversation. Each reader turn carries AGY_READ_ONLY. nouez keeps, under
 # nouez/agy/<consultant id>/, the consultant's record and each turn's message, events and error
 # output, on this computer only. A turn is shaped like a Codex turn (status, items, startedAt,
 # durationMs), so the reply, history and log code is shared.
@@ -2576,7 +2715,7 @@ def close_idle_agy(rec, seen, now):
 
 def agy_sweep(now, events, close):
     """Mark the idle Antigravity consultants that aren't their project's main stopped."""
-    recs = [r for r in consultant_records(root=agy_root()) if not is_leftover(r)]
+    recs = [r for r in consultant_records(root=agy_root()) if not is_leftover(r) and r.get("writer") is not True]
     mains = project_mains("antigravity", recs)
     rest = [r for r in recs if r["id"] not in mains]
     latest = {}
@@ -3695,9 +3834,13 @@ def agy_start_turn(rec, text, model, conversation, shown):
     if not write_json_atomic(base + ".json", meta):
         remove_turn_files(base)
         raise BridgeError(f"Could not write the turn's files in {folder}; nothing was sent.")
-    argv = [exe, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-            "--model", model, "--print-timeout", AGY_TURN_LIMIT,
-            "--settings", json.dumps(AGY_READ_ONLY, separators=(",", ":"))]
+    writer = rec.get("writer") is True
+    argv = [exe, "--input-format", "stream-json", "--output-format", "stream-json"]
+    if not writer:
+        argv.append("--disable-slash-commands")
+    argv += ["--model", model, "--print-timeout", AGY_TURN_LIMIT]
+    if not writer:
+        argv += ["--settings", json.dumps(AGY_READ_ONLY, separators=(",", ":"))]
     if conversation:
         argv += ["--conversation", conversation]
     argv += ["-p", ""]
@@ -3708,7 +3851,7 @@ def agy_start_turn(rec, text, model, conversation, shown):
         if not write_json_atomic(base + ".json", meta):
             remove_turn_files(base)  # leave no turn that looks as if it were starting
         raise BridgeError(f"Could not start agy: {e}") from None
-    save_turn_process(proc, meta, base + ".json", folder, "agy", may_write_files=False)
+    save_turn_process(proc, meta, base + ".json", folder, "agy", may_write_files=writer)
     return turn_id
 
 
@@ -3729,6 +3872,7 @@ def format_agy(recs):
 
 
 def start_agy_consultant(args, cwd):
+    writer = args.get("kind") == "write-code"
     new = flag(args, "new")
     if not agy_command():
         raise BridgeError("The Antigravity CLI (agy) isn't installed or can't be found: it isn't on PATH"
@@ -3736,7 +3880,8 @@ def start_agy_consultant(args, cwd):
     notice = safe_nouez_update_notice()
     notice = f"\n{notice}" if notice else ""
     root, existing = records_in_repo(cwd, lambda: consultant_records(root=agy_root()))
-    existing = reuse_order("antigravity", [r for r in existing if same_project(r, cwd) and not is_leftover(r)])
+    existing = reuse_order("antigravity", [r for r in existing if (r.get("writer") is True) == writer
+                                           and not is_leftover(r) and same_project(r, cwd)])
     if existing and not new:
         rec = existing[0]
         recent = agy_turns(rec["id"], REPLY_LOOKBACK)
@@ -3745,6 +3890,7 @@ def start_agy_consultant(args, cwd):
         count = f"{len(recent)}{'+' if len(recent) >= REPLY_LOOKBACK else ''} turn(s)"
         return (f"Using {rec['name']}, which already works in {root}; nothing new was started.\n"
                 + format_agy([rec]) + "\n"
+                + ("    write-code: your agy permissions, no approval prompts\n" if writer else "")
                 + f"    started: {when(rec.get('created')) or 'unknown'}; {count}\n"
                 + (f"    last turn: {describe_turn(recent[0])}\n" if recent else "")
                 + (f"Ignored {', '.join(ignored)}: they apply only to a new consultant (new=true). To change "
@@ -3763,7 +3909,7 @@ def start_agy_consultant(args, cwd):
         taken = {r.get("name") for r in consultant_records(include_stopped=True, root=agy_root())}
         rec = {"id": cid, "name": consultant_name(cwd, cid, taken, prefix=AGY_PREFIX), "cwd": cwd, "model": model,
                "created": round(time.time(), 3), "instructions": instructions or None, "title": title,
-               **({"extra": True} if new else {})}
+               **({"writer": True} if writer else {}), **({"extra": True} if new else {})}
         try:
             checked_folder(agy_root(), cid, create=True)
         except OSError as e:
@@ -3775,8 +3921,9 @@ def start_agy_consultant(args, cwd):
             f"    id: {cid}\n"
             f"    cwd: {cwd}\n"
             f"    model: {model} (Antigravity)\n"
-            f"    permissions: read-only (agy denies file writes and edits, commands and MCP tools)\n"
-            + (extra_note() if new else "")
+            + ("    write-code: your agy permissions, no approval prompts\n" if writer else
+               "    permissions: read-only (agy denies file writes and edits, commands and MCP tools)\n")
+            + (extra_note(writer) if new else "")
             + f"Send it work with SendConsultantMessage. Each message runs one agy turn; the "
             "consultant keeps its conversation between messages." + notice)
 
@@ -3805,6 +3952,7 @@ def start_agy_unasked(args, cwd):
 def send_agy_message(rec, args, message, sender, owner_words, timeout, kind, reason, cancel, progress):
     """SendConsultantMessage for an Antigravity consultant."""
     cid, name = rec["id"], rec["name"]
+    check_consultant_kind("antigravity", name, rec.get("writer") is True, kind, args)
     given, given_effort = args.get("model"), args.get("effort")  # the caller's, not nouez's own pick below
     override = given or given_effort
     revision, usage = flag(args, "revision"), {}
@@ -3824,12 +3972,12 @@ def send_agy_message(rec, args, message, sender, owner_words, timeout, kind, rea
     independent = independent_work(kind, revision)
     known = (agy_models() if override or routable or family or model_refusal(rec.get("model"), independent)
              else None)  # can take seconds, so read before taking the lock
-    # An Antigravity consultant runs no git, so it gets the diff text unless attach_diff=false.
+    # An Antigravity reviewer runs no git, so it gets the diff text unless attach_diff=false.
     stamp, patch, digest = (revision_for(args, rec.get("cwd"), take=flag(args, "attach_diff", True),
                                          inline_limit=AGY_PATCH_BYTES)
                             if flag(args, "revision") else ("", b"", ""))
     shown = f"[Message from {sender} via the consultants bridge]\n{stamp}\n{message}"
-    # An Antigravity consultant runs no commands and may not be able to read nouez's folder, so the
+    # An Antigravity reviewer runs no commands and may not be able to read nouez's folder, so the
     # diff the revision line names goes in the message, before the part history shows.
     # revision gives a diff here only when it is UTF-8.
     attached = (f"The diff named in the revision line below (sha256 {digest}), as nouez took it:\n<<<\n"
@@ -3840,6 +3988,10 @@ def send_agy_message(rec, args, message, sender, owner_words, timeout, kind, rea
         rec = read_json_file(os.path.join(consultant_folder(cid, agy_root()), "consultant.json"))
         if not rec or rec.get("id") != cid or rec.get("stopped"):
             raise BridgeError(f"{name} was stopped; nothing was sent. Start a consultant again with StartConsultant.")
+        if is_leftover(rec):
+            raise not_ours(name, rec)
+        writer = rec.get("writer") is True
+        check_consultant_kind("antigravity", name, writer, kind, args)
         current = agy_turns(cid, 1)
         # A turn that ended since the first read (a send with wait 0 before this one) may have failed on
         # its quota or ended a mark: a send nouez routes is picked again from the usage read (refused
@@ -3889,11 +4041,12 @@ def send_agy_message(rec, args, message, sender, owner_words, timeout, kind, rea
         conversation = agy_conversation(cid)
         if args.get("second_opinion_of") not in (None, "") and (conversation or current):
             raise BridgeError(NOT_BLIND.format(name=name))
-        text = f"{AGY_REMINDER}\n\n{attached}{shown}"  # the rules again every turn: a long conversation drifts
-        if not conversation:
-            standing = (f"Standing instructions for this consultation:\n<<<\n{rec['instructions']}\n>>>\n\n"
-                        if rec.get("instructions") else "")
-            text = f"{AGY_PREAMBLE}\n\n{standing}{attached}{shown}"
+        # Use the saved role even after a reconnect. Keep the scheduling reminder on both roles.
+        preamble = ("Don't schedule tasks or start background work. The turn ends when you reply." if writer
+                    else AGY_REMINDER if conversation else AGY_PREAMBLE)
+        standing = (f"Standing instructions for this consultation:\n<<<\n{rec['instructions']}\n>>>\n\n"
+                    if not conversation and rec.get("instructions") else "")
+        text = f"{preamble}\n\n{standing}{attached}{shown}"
         chain = next_review_round(cid, name, rec.get("cwd"), kind,
                                   agy_turns(cid, 20) if kind in REVIEW_ROUND_KINDS else [])
         check_cancel(cancel)  # after the reads above: the last point before delivery
@@ -3927,16 +4080,16 @@ def send_agy_message(rec, args, message, sender, owner_words, timeout, kind, rea
 
         def log_send():  # agy's quota takes a few seconds to read: don't hold the reply for it
             record_usage({**event, **usage_snapshot({"antigravity": read_agy_usage()})}, now=sent_at)
-        writer = threading.Thread(target=log_send, daemon=True)
-        _log_threads[:] = [t for t in _log_threads if t.is_alive()] + [writer]
-        writer.start()
+        log_thread = threading.Thread(target=log_send, daemon=True)
+        _log_threads[:] = [t for t in _log_threads if t.is_alive()] + [log_thread]
+        log_thread.start()
     if not timeout:
         return f"Delivered to {name} ({mode}, turn {turn_id}).{switched} {read_later(cid, turn_id)}"
     done, turn = wait_file_turn(cid, turn_id, timeout, cancel, progress_reporter(progress, name), read=agy_turn)
     if done:
         note = record_reply(cid, name, turn)
         picked = f", nouez's pick for a {kind}" if routed else ""
-        return format_turn(name, turn) + note + (
+        return format_turn(name, turn, writer=writer) + note + (
             f"\n\n({name} runs on {model}{picked}.)" if kept else
             f"\n\n(This turn ran on {model}, but nouez couldn't save it as {name}'s model, so later "
             "messages use the one it had.)") + (f"\n{switched.strip()}" if switched else "")
@@ -4023,7 +4176,7 @@ def agy_row(rec, latest):
     record and its latest turn."""
     model = rec.get("model") or ""
     return {"provider": "antigravity", "id": rec["id"], "name": rec.get("name") or rec["id"],
-            "leftover": is_leftover(rec),
+            "leftover": is_leftover(rec), "writer": rec.get("writer") is True,
             "cwd": rec.get("cwd") or "", "model": agy_base(model) or None, "effort": agy_level(model),
             "busy": bool(latest) and latest.get("status") == "inProgress",
             "updated": number((latest or {}).get("startedAt")) or number(rec.get("created")) or 0}
@@ -4125,17 +4278,17 @@ register_ops("antigravity", rank=1, find=lambda *a, **k: agy_resolve(*a, **k),
              # Antigravity consultant can't do.
              picks={
                  "quick-check": ((1, 0, 'gemini-4-carbon', 'low', "the strongest model at a quick check's level"),
-                                 (2, 2, 'gemini-4-neon', 'low', "used when Carbon isn't offered"),
+                                 (2, 1, 'gemini-4-neon', 'low', "used when Carbon isn't offered"),
                                  (4, 4, 'claude-opus-5-5', 'low', "on Google's Claude and GPT quota, not Claude Code's")),
                  "re-check": ((1, 0, 'gemini-4-carbon', 'medium', 'checking named fixes needs less than a first review'),
                               (2, 2, 'gemini-4-neon', 'medium', "used when Carbon isn't offered")),
                  "review": ((1, 1, 'gemini-4-carbon', 'high', 'revision=true puts the diff in the message'),
                             (1, 2, 'gemini-4-neon', 'high', 'revision=true puts the diff in the message')),
-                 "draft": ((1, 0, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high"),
+                 "draft": ((1, 1, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high"),
                            (2, 2, 'gemini-4-neon', 'high', "Gemini 4 Neon, on Google's Gemini quota; measured at xhigh, sent at high")),
                  "fact-check": ((1, 0, 'gemini-4-neon', 'high', "when it doesn't know, it says so more often than most; measured at xhigh, sent at high"),
                                 (1, 1, 'gemini-4-carbon', 'high', "when it doesn't know, it says so more often than most"),
-                                (2, 3, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high")),
+                                (2, 2, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high")),
                  "research": ((1, 1, 'gemini-4-carbon', 'high', 'in the same research group as Neon'),
                               (1, 2, 'gemini-4-neon', 'xhigh', "Gemini 4 Neon at its top level; it can't open a page"),
                               (2, 3, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's")),
@@ -4150,36 +4303,36 @@ register_ops("antigravity", rank=1, find=lambda *a, **k: agy_resolve(*a, **k),
                  "strategy": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
                  "legal": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
                  "medical": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
-                 "engineering": {'claude-opus-5-5': (1, 'max'), 'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max')},
+                 "engineering": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
                  "economics": {'claude-opus-5-5': (1, 'max'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (4, 'max'), 'gemini-4-hydrogen': (4, 'xhigh')},
                  "terminal": {'claude-sonnet-5-5': (1, 'max'), 'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
-                 "long-pdf": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'claude-sonnet-5-5': (2, 'max'), 'gemini-4-hydrogen': (2, 'xhigh')},
-                 "analysis": {'claude-opus-5-5': (2, 'max'), 'claude-sonnet-5-5': (2, 'max')},
+                 "long-pdf": {'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (2, 'xhigh'), 'gemini-4-neon': (2, 'xhigh'), 'claude-opus-5-5': (3, 'max'), 'claude-sonnet-5-5': (3, 'max')},
+                 "analysis": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max')},
                  "workflows": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max'), 'claude-opus-5-5': (4, 'max')},
                  "code": {'claude-opus-5-5': (1, 'max'), 'gemini-4-neon': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-hydrogen': (4, 'xhigh')},
-                 "hard-reasoning": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (4, 'xhigh'), 'claude-sonnet-5-5': (5, 'max')},
-                 "medical-records": {'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (4, 'xhigh'), 'claude-opus-5-5': (5, 'max'), 'gemini-4-carbon': (6, 'high'), 'gemini-4-hydrogen': (6, 'xhigh')},
+                 "hard-reasoning": {'gemini-4-neon': (2, 'xhigh'), 'claude-opus-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-hydrogen': (5, 'xhigh'), 'claude-sonnet-5-5': (6, 'max')},
+                 "medical-records": {'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (3, 'xhigh'), 'claude-opus-5-5': (4, 'max'), 'gemini-4-carbon': (5, 'high'), 'gemini-4-hydrogen': (5, 'xhigh')},
                  "multi-document": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max')},
                  "science-terminal": {'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'claude-opus-5-5': (5, 'max'), 'claude-sonnet-5-5': (6, 'max'), 'gemini-4-hydrogen': (7, 'xhigh')},
                  "physics": {'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh'), 'gemini-4-neon': (4, 'xhigh'), 'claude-sonnet-5-5': (5, 'max')},
                  "legal-drafting": {'claude-opus-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-neon': (3, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
-                 "knowledge-work": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'gemini-4-hydrogen': (5, 'xhigh')},
+                 "knowledge-work": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (3, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'gemini-4-hydrogen': (5, 'xhigh')},
                  "codebase-questions": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh')},
              },
              # Its own processes on the sessions page, and its lines of NouezStatus's usage.
              processes=lambda procs: agy_processes(procs),
              status_usage=lambda now, stack: agy_status_usage(now, stack),
              doctor=lambda say: agy_doctor(say),
-             cli="agy", cli_label="Google's Antigravity CLI (agy)", ask='"ask Gemini"', family_example="gemini",
+             cli="agy", ask='"ask Gemini"', family_example="gemini",
              start_alternate="Antigravity (agy)",
              start_model="for provider antigravity an agy model such as gemini-4-neon (ConsultantBudget lists them)",
              model_default="for Antigravity, gemini-4-neon at level high",
-             start_limits="An Antigravity consultant is read-only by agy's deny rules: it reads files but runs no commands, and takes one message at a time.",
+             start_limits="Antigravity takes one message at a time. Its readers use agy's deny rules and run no commands.",
              provider_help="antigravity for Google's Antigravity CLI (agy) and its models, such as gemini-4-neon",
-             provider_detail="An Antigravity consultant is read-only by agy's deny rules (no file writes or edits, commands or MCP tools) and takes one message at a time.",
+             provider_detail="Antigravity readers have deny rules for edits, commands, MCP tools and URL actions.",
              effort_help="Antigravity only: the model level for a new consultant, such as low, medium, high or xhigh. Default high.",
              listed_records="Antigravity consultants StartConsultant started",
-             busy_name="Antigravity", send_limits="An Antigravity consultant runs no commands: put the diff or output it needs in the message.",
+             busy_name="Antigravity", send_limits="An Antigravity reader runs no commands: put the diff or output it needs in the message.",
              revision_help="An Antigravity consultant also gets that diff's text in the message (it goes to Google), unless attach_diff is false.",
              attach_help=lambda blind: ("Optional, Antigravity consultants only, and refused as true without revision=true: whether the revision diff nouez takes goes in the message, so the consultant reviews exactly that. Its text goes to Google, deleted lines and untracked files included. false sends only the revision line"
                                         + (", and is refused for a blind second opinion on a review that named a revision" if blind else "")
@@ -4201,7 +4354,7 @@ register_ops("antigravity", rank=1, find=lambda *a, **k: agy_resolve(*a, **k),
 # consultant's cwd, its message on stdin, and the next one continues the same OpenCode session with
 # -s. It runs with the user's own OpenCode settings: nouez adds no permission, setting, option (never
 # --auto) or instruction of its own, and passes -m and --variant only for a send that names them. It
-# takes only kind write-code, and only it does. Each turn runs under a runner of its own,
+# takes only kind write-code. Each turn runs under a runner of its own,
 # `server.py opencode-turn`, detached so it outlives the server that sent it: the
 # runner starts OpenCode, waits for it with no time limit (as for Codex), and then writes the turn's
 # end record (.end): its exit code, the files it changed and what `opencode run` rejected. Readers
@@ -4827,8 +4980,7 @@ def opencode_budget(now, family=None):
     exe = opencode_command()
     if not exe:
         return [f"OpenCode: not installed. {opencode_missing()}", "",
-                "Nothing to suggest for write-code: it goes only to OpenCode, which isn't installed. Write the "
-                "code yourself."]
+                "No OpenCode handoff is available."]
     costs = opencode_costs(now)
     spent = ("  nouez's OpenCode turns cost: not known, the usage log is off." if costs is None else
              f"  nouez's OpenCode turns cost ${costs[0]:.2f} in the last {OC_COST_DAYS} days ({costs[1]} turn(s) sent "
@@ -4875,7 +5027,7 @@ def opencode_row(rec, latest):
     """An OpenCode consultant's row in the list of consultants (consultant_overview): a write-code
     consultant, with the model its newest turn named, or OpenCode's settings'."""
     return {"provider": "opencode", "id": rec["id"], "name": rec.get("name") or rec["id"],
-            "leftover": False, "cwd": rec.get("cwd") or "", "model": opencode_turn_model(rec["id"]),
+            "leftover": False, "writer": True, "cwd": rec.get("cwd") or "", "model": opencode_turn_model(rec["id"]),
             "effort": None, "busy": bool(latest) and latest.get("status") == "inProgress",
             "updated": number((latest or {}).get("startedAt")) or number(rec.get("created")) or 0}
 
@@ -4913,7 +5065,7 @@ register_ops("opencode", rank=0, find=lambda *a, **k: opencode_resolve(*a, **k),
              send=lambda *a, **k: send_opencode_message(*a, **k),
              stop=lambda rec, turn_only, cancel: stop_opencode_consultant(rec, turn_only),
              wait=lambda *a, **k: opencode_wait(*a, **k),
-             writer_budget=lambda *a, **k: opencode_budget(*a, **k), missing_writer=opencode_missing,
+             writer_budget=lambda *a, **k: opencode_budget(*a, **k),
              installed=lambda: bool(opencode_command()),
              start=lambda *a, **k: start_opencode_consultant(*a, **k),
              is_extra=lambda rec: record_is_extra(rec), last_use=lambda rec: record_last_use(rec, opencode_root()),
@@ -4924,7 +5076,7 @@ register_ops("opencode", rank=0, find=lambda *a, **k: opencode_resolve(*a, **k),
              turn=lambda cid: next(iter(opencode_turns(cid, 1)), None),
              model=lambda cid: opencode_turn_model(cid),
              doctor=lambda say: opencode_doctor(say),
-             cli="opencode", cli_label="OpenCode",
+             cli="opencode",
              listed_records="OpenCode consultants StartConsultant started",
              stop_help="OpenCode: end the running turn and mark the consultant stopped, keeping its OpenCode session.",
              write_scope="OpenCode ones take only write-code and edit files and run commands as the user's OpenCode settings allow",
@@ -4934,10 +5086,11 @@ register_ops("opencode", rank=0, find=lambda *a, **k: opencode_resolve(*a, **k),
              busy_name="OpenCode",
              message_model="OpenCode: provider/model, e.g. anthropic/claude-haiku-5-5. Default: OpenCode's agent model if the user's settings set one, otherwise the session's last model (one named on an earlier send can carry over), otherwise the user's default; name it on each send that needs it.",
              message_effort="OpenCode: the model variant (--variant), for this message; pass it on each send that needs it.",
-             kind_help="write-code (writing code from a structure you wrote) goes only to an OpenCode consultant, which takes no other kind; its reply lists the files whose git status changed during the turn (edits by anyone) and its cost. It works in its own project: a path outside it is read or written only if the user's OpenCode settings allow that (otherwise refused), so put what it needs in the message or in its folder.",
-             writer_family="For write-code, when the user names a family, pass family and a matching model as provider/model on the send.",
-             writer_report="For write-code or a writer provider, it reports whether the writer is installed, recent turn costs when available, and how to start and address the writer.",
-             budget_provider="opencode goes with kind write-code only.", consultant_noun="an OpenCode consultant",
+             kind_help="OpenCode takes only write-code (writing code from a structure you wrote). Its reply lists the files whose git status changed during the turn (edits by anyone) and its cost. It works in its own project: a path outside it is read or written only if the user's OpenCode settings allow that (otherwise refused), so put what it needs in the message or in its folder.",
+             writer_family="For OpenCode, when the user names a family, pass family and a matching model as provider/model on the send.",
+             writer_report="For OpenCode (also write-code without a provider), it reports installation, recent turn costs and how to start the writer.",
+             budget_options=" Ignored for the OpenCode budget.",
+             budget_provider="opencode goes with kind write-code only.",
              turn_hint=lambda turn, reply: "" if turn["status"] == "interrupted" else
                  "\nThe turn failed in OpenCode (the error above is OpenCode's), not in nouez. The reply "
                  "lists the files it changed before it failed.",
@@ -5075,7 +5228,7 @@ def is_leftover(item):
 
 
 def not_ours(name, item):
-    """The refusal for a consultant nouez may not message or read: not one of its read-only ones."""
+    """The refusal for a consultant nouez may not message or read: not one of its own."""
     return BridgeError(f"{name} isn't a consultant nouez started. {ONLY_OURS}"
                        + (" It is a 0.32 working consultant: StopConsultant can stop it." if is_leftover(item)
                           else " Use StartConsultant for one.") + " Nothing was sent or read.")
@@ -5482,14 +5635,17 @@ def stall_advice(name, limit, command, why=""):
             "consultant, this turn included.")
 
 
-def format_turn(name, turn, limit=MAX_REPLY_CHARS):
+def format_turn(name, turn, limit=MAX_REPLY_CHARS, writer=False):
     reply = cap_reply(turn["id"], turn_reply(turn), limit)
     if turn["status"] != "completed":
         err = (turn.get("error") or {}).get("message", "")
         ops = CONNECTOR_OPS.get(turn.get("provider"))
         if ops is None:
             ops = next((entry for _, entry in connected("turn_hint") if entry["rank"] is None), None)
-        hint = ops["turn_hint"](turn, reply) if ops and "turn_hint" in ops else ""
+        if writer and turn["status"] == "failed":
+            hint = "\nThe writer may already have changed files. Check the changes before sending again."
+        else:
+            hint = ops["turn_hint"](turn, reply) if ops and "turn_hint" in ops else ""
         return f"{name}: turn {turn['id']} {turn['status']}. {err}\nPartial reply:\n{reply or '(none)'}{hint}"
     return f"Reply from {name}:\n\n{reply or '(no text reply)'}"
 
@@ -9540,20 +9696,27 @@ def list_consultants(args, cancel=None, progress=None):
             if not (r["provider"] in sids and r["leftover"])]  # listed below, with the user sessions
     # A blocking verdict counts as needing the user only for a day: an older one was usually
     # answered by fixes and a re-check, often with another consultant.
-    rows.sort(key=lambda r: (not (r["pending"] or r["long"] or r["verdict"] in ("changes", "no", "incomplete")
-                                  and now - r["verdict_at"] < ATTENTION_SECONDS),
-                             not r["busy"], -r["updated"]))
+    def rank(r):
+        if r.get("writer"):
+            return (1,)
+        attention = r["pending"] or r["long"] or (r["verdict"] in ("changes", "no", "incomplete")
+                                                   and now - r["verdict_at"] < ATTENTION_SECONDS)
+        return (0, not attention, not r["busy"], -r["updated"])
+    rows.sort(key=rank)
     lines = []
     titles = {t["id"]: t.get("name") for found_threads in threads.values() for t in found_threads}
     titles.update((rec["id"], rec.get("title")) for recs in found.values() for rec in recs)
     for r in rows:
         label = "done, no reply logged" if r["pending"] else r["verdict"] or r["state"]
+        if r.get("writer"):
+            status = (latest.get(r["id"]) or {}).get("status")
+            label = "working" if r["busy"] else status or "idle"
         model = " ".join(x for x in (r["model"], r["effort"]) if x)
         lines.append(f"- {label} | {ago(r['updated'], now) or '?'} | {r['kind'] or '-'} | "
                      f"{r['cwd']} | {r['name']} | {model} | {r['id']}" + title_suffix(titles[r["id"]])
                      + (f" | started by: {LEFTOVER}" if r["leftover"] else ""))
     writers = [(p, rec) for p, recs in found.items() if connector(p).writes for rec in recs]
-    for pid, rec in writers:  # the write-code consultants: no verdict to wait for
+    for pid, rec in writers:  # dedicated writers supply their own model and turn lookups
         ops = CONNECTOR_OPS[pid]
         turn = ops["turn"](rec["id"]) or {}
         state = "working" if turn.get("status") == "inProgress" else turn.get("status") or "idle"
@@ -9568,12 +9731,10 @@ def list_consultants(args, cancel=None, progress=None):
     return "\n".join(_printable(line) for line in lines) + note
 
 
-def file_consultant(to, exact_only=False, writes=None):
+def file_consultant(to, exact_only=False):
     """(its connector's operations, its record) for the consultant `to` names among the file-backed
-    connectors, asked in rank order, or None. What a connector's `find` raises is raised. With
-    `writes` True or False, only the connectors that write code, or only those that don't, are asked."""
-    ranked = (e for e in CONNECTOR_OPS.values()
-              if e["rank"] is not None and (writes is None or connector(e["id"]).writes == writes))
+    connectors, asked in rank order, or None. What a connector's `find` raises is raised."""
+    ranked = (e for e in CONNECTOR_OPS.values() if e["rank"] is not None)
     for entry in sorted(ranked, key=lambda e: e["rank"]):
         rec = entry["find"](to, exact_only)
         if rec is not None:
@@ -9633,10 +9794,24 @@ def optional_text(value, before="", after=""):
 
 
 def offered_kinds():
-    """The kinds of consultation the connected connectors take, in CONSULT_KINDS' order: write-code
-    with a connector that writes code, the others with a read-only one."""
-    reads, writes = bool(reader_ids()), any(connector(pid).writes for pid, _ in connected())
-    return [k for k in CONSULT_KINDS if (writes if k == "write-code" else reads)]
+    """All connectors take write-code. Only those with reader support take other kinds."""
+    if reader_ids():
+        return list(CONSULT_KINDS)
+    return ["write-code"] if connected() else []
+
+
+def check_consultant_kind(provider, name, writer, kind, args):
+    """The consultant's saved role decides what can reach it, including a steer."""
+    if writer and args.get("second_opinion_of") not in (None, ""):
+        raise BridgeError(f"{name} writes code. A blind second opinion needs two read-only consultants. Nothing was sent.")
+    if writer and kind != "write-code":
+        raise BridgeError(f'{name} takes only kind "write-code". Start a read-only consultant for {kind}. Nothing was sent.')
+    if not writer and kind == "write-code":
+        raise BridgeError(f'{name} is read-only. Only if the user asked this provider to write, call StartConsultant '
+                          f'with provider "{provider}" and kind "write-code". Nothing was sent.')
+    if writer and flag(args, "revision"):
+        raise BridgeError("revision=true doesn't apply to write-code, which writes code instead of reviewing it. "
+                          "Nothing was sent.")
 
 
 NO_CONNECTOR = "Consultations are unavailable: no connector is registered."
@@ -9677,7 +9852,9 @@ def family_hint():
     return f' ("ask {family.title()}": {family})' if family else ""
 
 
-def extra_note():
+def extra_note(writer=False):
+    if writer:
+        return "    extra: started with new=true, so StartConsultant never reuses it. Writers stay open until stopped.\n"
     close = ("no_auto_close is on, so nouez doesn't close it" if switch_on("no_auto_close")
              else f"nouez closes it after {span_text(AUTO_CLOSE_IDLE)} idle")
     return f"    extra: started with new=true, so StartConsultant never reuses it; {close}\n"
@@ -9686,7 +9863,7 @@ def extra_note():
 def start_consultant(args, cancel=None, progress=None):
     need_connector("Nothing was started.")
     if flag(args, "working"):
-        roles = ", and ".join(filter(None, [optional_text(reader_names(), after=" consultants only read"),
+        roles = ", and ".join(filter(None, [optional_text(reader_names(), after=" consultants only read by default"),
                                             wording("working_help")]))
         raise BridgeError("Working consultants were removed in 0.33" + optional_text(roles, ": ")
                           + ". Nothing was started. Call StartConsultant without working.")
@@ -9697,7 +9874,14 @@ def start_consultant(args, cancel=None, progress=None):
     providers = [p for p, _ in connected()]
     if provider is not None and provider not in providers:
         raise BridgeError(f"`provider` must be one of {', '.join(providers)}, not {provider!r}.")
+    kind = args.get("kind")
+    if kind is not None and kind not in offered_kinds():
+        raise BridgeError(f"`kind` must be one of {', '.join(offered_kinds())}. Nothing was started.")
+    if kind == "write-code" and provider is None:
+        raise BridgeError('For write-code, pass the provider from ConsultantBudget to StartConsultant. Nothing was started.')
     if provider is not None:
+        if connector(provider).writes and kind and kind != "write-code":
+            raise BridgeError(f'{PROVIDER_TITLES[provider]} takes only write-code. Nothing was started.')
         return CONNECTOR_OPS[provider]["start"](args, cwd)
     # No provider named: the first read-only connector whose CLI is installed, in the registry's order.
     first = next((p for p in PROVIDERS if p in CONNECTOR_OPS and CONNECTOR_OPS[p]["installed"]()), None)
@@ -10052,7 +10236,7 @@ NOT_BLIND = ("{name} has had messages already, so its opinion wouldn't be blind.
              "new one with StartConsultant (the other provider, new=true) and send to that.")
 
 
-def second_opinion(args, to):
+def second_opinion(args, to, dest):
     """For second_opinion_of: (the first brief of that consultant's review chain, args with the
     revision it named, the destination `to`: its connector's operations with its record, or for the
     fallback connector's with what its `pin` gives, which names that one consultant from then on).
@@ -10066,9 +10250,8 @@ def second_opinion(args, to):
         raise BridgeError("second_opinion_of sends the first brief of that review as it was, so the second "
                           "opinion stays blind: leave out message and owner_words. Nothing was sent.")
     src = file_consultant(original)
-    if src and connector(src[0]["id"]).writes:
-        raise BridgeError(f"{original} is {src[0]['consultant_noun']}, which writes code: a second opinion is on a "
-                          f"review by {reader_consultant()}. Nothing was sent.")
+    if src and (connector(src[0]["id"]).writes or src[1].get("writer") is True):
+        raise BridgeError(f"{original} writes code. A blind second opinion needs two read-only consultants. Nothing was sent.")
     if src:
         fops = src[0]
         fid, fname, recent = fops["source_review"](src[1])
@@ -10076,7 +10259,6 @@ def second_opinion(args, to):
         fops = fallback_ops(original)
         fid, fname, recent = fops["source_review"](original)
     fprovider = fops["id"]
-    dest = file_consultant(to, writes=False)
     if dest is None:
         entry = fallback_ops(to)
         dest = (entry, entry["pin"](to))
@@ -10189,7 +10371,7 @@ def send_route(kind, provider, client=None, now=None, revision=False, usage=None
     now = now or time.time()
     state = {provider: {}}
     try:
-        if not CONNECTOR_OPS[provider]["route_usage"](state[provider], now, client):
+        if not CONNECTOR_OPS[provider]["route_usage"](state[provider], now, client) and kind != "write-code":
             return None
         if usage is not None:
             usage.update(state)
@@ -10201,7 +10383,7 @@ def send_route(kind, provider, client=None, now=None, revision=False, usage=None
 def no_room(kind, provider, routed, usage, now, revision=False, blind=False, family=None, focus=None):
     """The refusal for a send nouez routes when its consultant's provider has no model with room
     (`routed` is pick_consultant's {"none": why}): nothing is sent, and it names the other
-    provider's pick to start; a send never moves to the other provider by itself. With a `family`
+    provider's pick for read-only work. A send never moves by itself. With a `family`
     the user named, no other family is named: the user decides."""
     what = f"{family} model" if family else f"{PROVIDER_TITLES[provider]} model"
     head = (f"{PROVIDER_TITLES[provider]}: {routed['none']}." if routed.get("fits") is False
@@ -10255,7 +10437,7 @@ def send_elsewhere(kind, provider, model, usage, now, revision=False, blind=Fals
     when it isn't set up or its usage isn't known. For a note on a turn that went ahead: only where
     later turns can go, never to send this one again. With a `family`
     the user named, only that family's models."""
-    st, k = usage.get(provider), kind if kind in CONSULT_PICK_KINDS else "other"
+    st, k = usage.get(provider), kind if kind in CONSULT_KINDS else "other"
     same = pick_consultant(k, {provider: st}, now, revision, provider, family=family, focus=focus)
     room = "none" not in same and same["title"] != quota_title(provider, model, st) and same["usage"] != "unknown"
     settings = ", ".join(f'{f} "{same[f]}"' for f in ("model", "effort") if room and same[f])
@@ -10270,6 +10452,8 @@ def send_elsewhere(kind, provider, model, usage, now, revision=False, blind=Fals
     title = PROVIDER_TITLES[provider]
     if blind:
         return f"A blind second opinion here has to come from {title}, so none can take it now: tell the user."
+    if kind == "write-code":
+        return f"The user asked {title} to write. Tell them it has no room."
     if not installed:
         return f"No consultant other than {title} is set up, so none has room: tell the user."
     state, pick = {}, None
@@ -10331,14 +10515,13 @@ def send_consultant_message(args, cancel=None, progress=None):
     if blind and len(reader_ids()) < 2:
         raise BridgeError("A second opinion comes from another provider, but no other provider that reviews "
                           "is connected. Nothing was sent.")
-    writer = file_consultant(to, writes=True)
-    if blind and writer:
-        raise BridgeError(f"{writer[1]['name']} is {writer[0]['consultant_noun']}, which writes code; a blind second opinion "
-                          f"goes to {reader_consultant()}. Nothing was sent.")
+    dest = file_consultant(to)
+    if blind and dest and (connector(dest[0]["id"]).writes or dest[1].get("writer") is True):
+        raise BridgeError(f"{to} writes code. A blind second opinion needs two read-only consultants. Nothing was sent.")
     if blind:
         # The destination second_opinion found is the one sent to: it isn't looked up again by `to`
         # (the fallback uses the full thread id it had then).
-        message, args, dest = second_opinion(args, to)
+        message, args, dest = second_opinion(args, to, dest)
     else:
         message = args.get("message") or ""
     if not message:
@@ -10374,21 +10557,8 @@ def send_consultant_message(args, cancel=None, progress=None):
         message = (f"The user's own words, as they typed them:\n<<<\n{owner_words}\n>>>\n\n"
                    f"The rest of this message is {sender}'s.\n\n{message}")
     message = with_footer_request(message, kind)
-    if writer:
-        return writer[0]["send"](writer[1], args, message, sender, owner_words, timeout, kind, reason, cancel, progress)
-    if kind == "write-code":
-        writers = connected("writer_budget")
-        if not writers:
-            raise BridgeError("write-code is unavailable: no writer is connected. Nothing was sent.")
-        available = next(((pid, ops) for pid, ops in writers if ops["installed"]()), None)
-        if available is None:
-            advice = " ".join(ops["missing_writer"]() for _, ops in writers)
-            raise BridgeError(f"{advice} Write the code yourself. Nothing was sent.")
-        pid, ops = available
-        raise BridgeError(f"write-code goes only to {ops['consultant_noun']}, and {to!r} isn't one: StartConsultant "
-                          f'with provider "{pid}", then send to that one. Nothing was sent.')
-    if not blind:
-        dest = file_consultant(to, writes=False)
+    if blind and kind == "write-code":
+        raise BridgeError("A blind second opinion requires a read-only kind. Nothing was sent.")
     if dest:
         return dest[0]["send"](dest[1], args, message, sender, owner_words, timeout, kind, reason, cancel, progress)
     return fallback_ops(to)["send"](to, args, message, sender, owner_words, timeout, kind, reason, cancel, progress)
@@ -10925,7 +11095,7 @@ PICK_TASKS = ("terminal", "long-pdf", "analysis", "workflows", "code", "hard-rea
               "multi-document", "science-terminal", "physics", "legal-drafting", "knowledge-work",
               "codebase-questions")
 # The kinds whose groups no topic or task changes.
-FIXED_KINDS = ("plan-critique", "fact-check", "other")
+FIXED_KINDS = ("plan-critique", "fact-check", "write-code", "other")
 # The tasks whose work may have to run commands, which only a connector that `runs_commands` can.
 COMMAND_TASKS = ("terminal", "science-terminal")
 
@@ -10933,6 +11103,11 @@ COMMAND_TASKS = ("terminal", "science-terminal")
 def kind_picks(kind):
     """`kind`'s picks on the card, in rank order: the rows every registered connector lists for it,
     by group, then place, each (provider, model, effort, why, group, place); () for a kind none lists."""
+    if kind == "write-code":
+        # The card already ranks each provider's models by overall strength.
+        # Reuse that order and effort across card updates, without the critique's premise advice.
+        return tuple((pid, model, effort, "ranked by overall strength", group, place)
+                     for pid, model, effort, _, group, place in kind_picks("plan-critique"))
     # A reason that depends on what else is connected is given as a function, called here.
     rows = [(pid, model, effort, why() if callable(why) else why, group, place) for pid, entry in CONNECTOR_OPS.items()
             for group, place, model, effort, why in (entry.get("picks") or {}).get(kind, ())]
@@ -10973,12 +11148,12 @@ CONSULT_NOTES = {
     "plan-critique": "In the brief, ask it first to say whether any premise, assumption or framing is wrong, and "
                      "to give each objection with the scenario where a user would be affected.",
     "research": "Also for reading many files or long logs, and audits. Ask for a short answer with its sources.",
-    "draft": "consultants can't write files: ask for the change as a unified diff in its "
+    "draft": "consultants doing a draft can't write files: ask for the change as a unified diff in its "
              "reply, naming the files. "
              "Check it, apply it with git apply, run the tests, and have the change reviewed as usual.",
     "fact-check": "Ask for its sources, and check the ones you will rely on.",
     "write-code": "Give it the structure you wrote: the file, the names, one line per function or test. Wait for "
-                  "its reply, then run the tests and review the files it lists as your own change.",
+                  "its reply, then run the tests and review the changes as your own.",
 }
 # Added in code to these kinds' notes, so a prompts file can't drop the line nouez reads the verdict from.
 VERDICT_NOTE = "Ask for \"Verdict: OK\" or \"Verdict: CHANGES\" on its first line, where nouez reads it."
@@ -11278,8 +11453,8 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
     order. Listed models not on the card come after every card pick, by saved score, else in the
     order listed."""
     independent = independent_work(kind, revision)
-    kind = kind if kind in CONSULT_PICK_KINDS else "other"
-    board = {} if kind in ("other", "plan-critique") else aa_index(scores if scores is not None else saved_scores())
+    kind = kind if kind in CONSULT_KINDS else "other"
+    board = {} if kind in ("other", "plan-critique", "write-code") else aa_index(scores if scores is not None else saved_scores())
     rank = {e: i for i, e in enumerate(EFFORT_ORDER)}
     credits_ok = provider is not None if credits is None else credits
     options, out, named, offered, card_out = [], [], [], [], False
@@ -11444,6 +11619,8 @@ def suggestion_text(kind, best, family=None, focus=None):
            ([f'effort "{best["effort"]}"'] if best["effort"] else [])
     # A new consultant starts on the model, and on the effort too where its connector says so (`start_effort`).
     start = [f'provider "{best["provider"]}"'] + (send if CONNECTOR_OPS[best["provider"]]["start_effort"] else send[:1])
+    if kind == "write-code":
+        start.insert(1, 'kind "write-code"')
     return (f'{kind}: StartConsultant {", ".join(start)}; SendConsultantMessage '
             + ", ".join([f'kind "{kind}"'] + ([f'family "{family}"'] if family else [])
                         + [f'{key} "{value}"' for key, value in zip(("topic", "task"), best.get("focus") or ())
@@ -11514,7 +11691,7 @@ def suggestion_lines(kind, state, now, only=None, revision=False, scores=None, f
         if not kind or "none" in best:
             continue
         lines += [f"  {n}" for n in best["notes"]]
-        if not independent_work(k, revision) and model_refusal(best["model"], True):
+        if k != "write-code" and not independent_work(k, revision) and model_refusal(best["model"], True):
             lines.append("  With the work's diff (revision=true) it goes to a model of another family: call "
                          "ConsultantBudget with revision=true for that pick.")
         if k in ("review", "bug-hunt", "plan-critique"):
@@ -11535,7 +11712,7 @@ def suggestion_lines(kind, state, now, only=None, revision=False, scores=None, f
                              f"{'research' if k == 'research' else 'a fact-check'} that needs a "
                              f"page's text (docs, a changelog, an issue) goes to {PROVIDER_TITLES[reader]}: "
                              f"{call_text(page)}.")
-        if commands and not CONNECTOR_OPS[best["provider"]].get("runs_commands"):
+        if k != "write-code" and commands and not CONNECTOR_OPS[best["provider"]].get("runs_commands"):
             lines.append(command_line(k, best))
     if kind == "other":
         lines.append("  For kind other, a send keeps the consultant's model and effort as they are.")
@@ -11563,28 +11740,31 @@ def consultant_budget(args, cancel=None, progress=None):
     if kind is not None and kind not in CONSULT_KINDS:
         raise BridgeError(f"`kind` must be one of {', '.join(offered_kinds())}.")
     providers = tuple(p for p, _ in connected())
-    if kind == "write-code" and not any(connector(p).writes for p in providers):
-        raise BridgeError("write-code is unavailable: no writer is connected.")
     if only is not None and only not in providers:
         raise BridgeError(f"`provider` must be one of {', '.join(providers)}.")
-    if kind and only and (kind == "write-code") != (only is not None and connector(only).writes):
-        writer = next(c for c in CONNECTORS if c.id in providers and c.writes)
-        raise BridgeError(f"write-code goes only to {writer.title}, and {writer.title} takes only write-code: pass kind "
-                          f"\"write-code\" with provider \"{writer.id}\" (or neither).")
+    if kind and kind != "write-code" and only and connector(only).writes:
+        raise BridgeError(f"{PROVIDER_TITLES[only]} takes only write-code.")
     if flag(args, "revision") and (kind == "write-code"
                                    or (only is not None and connector(only).writes)):  # as the send refuses it
         raise BridgeError("revision=true doesn't apply to write-code, which writes code instead of reviewing it: "
                           "omit `revision`.")
     head = [f"Consultation budget, {time.strftime('%a %b %d %H:%M', time.localtime(now))}:", ""]
-    # The write-code section: the writer the user named, else every one connected.
-    writers = [only] if only is not None and connector(only).writes else [
-        c.id for c in CONNECTORS if c.writes and c.id in CONNECTOR_OPS]
-
-    def written():  # read when it is shown
-        return [line for i, pid in enumerate(writers)
-                for line in ([""] if i else []) + CONNECTOR_OPS[pid]["writer_budget"](now, family)]
-    if kind == "write-code" or (only is not None and connector(only).writes):
-        return "\n".join(head + written())
+    # Use a review provider for writing only when named. An unqualified handoff
+    # keeps the dedicated writer's budget.
+    def written():
+        lines = []
+        for pid, ops in connected("writer_budget"):
+            if only is None or only == pid:
+                if lines:
+                    lines.append("")
+                lines += ops["writer_budget"](now, family)
+        return lines
+    if (kind == "write-code" and not only) or (only and connector(only).writes):
+        lines = written()
+        if not only and reader_ids():
+            lines += [f"Only if the user asks {reader_names('or')} to write, pass that provider with kind write-code "
+                      "to ConsultantBudget and StartConsultant."]
+        return "\n".join(head + lines)
     out = list(head)
     state, logins = {}, []
     readers = [p for p in PROVIDERS if p in CONNECTOR_OPS]
@@ -11634,8 +11814,7 @@ USAGE_LOG_MONTH = 30 * 86400        # and when its first event is older than thi
 USAGE_LOG_KEEP_DAYS = 365           # a renamed log not changed for this long is deleted
 USAGE_LOG_KEEP_BYTES = 100 * 1024 * 1024  # and the oldest go while the renamed ones add up to more
 USAGE_LOG_WAIT = 2                  # seconds a write waits for another server's; then the event is skipped
-CONSULT_KINDS = ("quick-check", "re-check", "review", "bug-hunt", "plan-critique", "research",
-                 "draft", "fact-check", "write-code", "other")
+CONSULT_KINDS = (*CONSULT_PICK_KINDS[:-1], "write-code", "other")
 REASON_CHARS = 300
 _usage_log_lock = threading.Lock()
 
@@ -13108,7 +13287,7 @@ def get_file_reply(rec, args, timeout, offset, cancel, progress, read, recent):
         if not done:
             return still_working_reply(name, cid, turn)
     note = record_reply(cid, name, turn)
-    return reply_part(name, turn, offset) if offset else format_turn(name, turn) + note
+    return reply_part(name, turn, offset) if offset else format_turn(name, turn, writer=rec.get("writer") is True) + note
 
 
 def file_history(rec, limit, recent, title):
@@ -13252,7 +13431,7 @@ def run_file_waiter(rec, turn_id, read, root, title, **advice):
     if not done:
         print_unfinished(name, cid, turn_id, turn, stall, **advice)
         return 0
-    print_finished(name, cid, f"{title} consultant {cid}", turn_id, turn)
+    print_finished(name, cid, f"{title} consultant {cid}", turn_id, turn, writer=rec.get("writer") is True)
     return 0
 
 
@@ -13446,12 +13625,12 @@ def print_unfinished(name, thread_id, turn_id, turn, stall, **advice):
                         f"again in the background:\n{again}"))
 
 
-def print_finished(name, thread_id, whose, turn_id, turn, asked=None):
+def print_finished(name, thread_id, whose, turn_id, turn, asked=None, writer=False):
     """The waiter's report of an ended turn, reply included; `whose` names the thread for the reader,
     `asked` the turn the message went to (see record_reply)."""
     note = record_reply(thread_id, name, turn, asked=asked)
     print(f"The consultant's turn has ended ({whose}, turn {turn_id}).\n")
-    print(format_turn(name, turn, WAITER_REPLY_CHARS) + note)
+    print(format_turn(name, turn, WAITER_REPLY_CHARS, writer) + note)
 
 
 def share(n, total):
@@ -13937,7 +14116,8 @@ def consultant_overview(threads, records, events, latest_turns):
             last = next((sent[tid, p] for p in turn.get("continued_sends", ()) if (tid, p) in sent), {})
         reply = None if row.get("leftover") else replied.get(key)
         row["busy"] = row["busy"] or turn.get("status") == "inProgress"
-        row["kind"] = last.get("kind") if isinstance(last.get("kind"), str) else None
+        row["kind"] = ("write-code" if row.get("writer") else
+                       last.get("kind") if isinstance(last.get("kind"), str) else None)
         row["verdict"] = logged_verdict(reply) if reply and not row["busy"] else None
         row["verdict_at"] = number((reply or {}).get("ts")) or 0
         # A connector whose turns always originate here (`always_ours`) counts them even while their
@@ -15503,16 +15683,16 @@ def top_exit_code(days, given, page, given_page, legacy, supervisor_pages=None):
 # --- MCP stdio server --------------------------------------------------------
 
 def instructions_head():
-    labels = and_list((ops["cli_label"] for _, ops in connected("cli_label")), "or")
-    if not labels:
+    if not connected():
         return "Consultations are unavailable. The Claude Code session tools still work. "
     readers = reader_names()
     reports = []
     if readers:
         verb = "is a read-only second opinion" if len(reader_ids()) == 1 else "are read-only second opinions"
-        reports.append(f"{readers} {verb} on another model")
+        reports.append(f"{readers} {verb} unless asked by the user to write "
+                       "(provider + kind write-code at budget and start)")
     reports.extend(ops["write_settings"] for _, ops in connected("write_settings"))
-    return f"Consultants run on {labels}. " + "; ".join(reports) + ". "
+    return "Consultants run on local CLIs. " + ". ".join(reports) + ". "
 
 
 # What a clone gets with no CLAUDE.md or skill of the user's: consulting at the points where a
@@ -15557,7 +15737,7 @@ def default_instructions():
     examples = wording("ask", ", ")
     return ("Consult whenever the user asks (" + optional_text(examples, after=", ") + "a second opinion) or the user's own "
             "instructions call for one. Each time: call ConsultantBudget with its kind; StartConsultant "
-    "with cwd set to your working directory and the provider it suggests; then SendConsultantMessage "
+    "with cwd set to your working directory and the suggested provider; then SendConsultantMessage "
     "with the kind, which applies the suggested model and effort. Use the suggestion unless the user "
     "named others or the user's own instructions route otherwise. Don't wait for the reply, and never "
     "take a 'still working' result for one: the send's result says how to get it."
@@ -16565,7 +16745,9 @@ def tool_schemas():
         selection = f"Without provider it uses {reader} when installed."
     else:
         selection = "Without provider a read-only consultant is unavailable."
-    scope = "; ".join(filter(None, [optional_text(reader, after=" consultants never edit anything"), wording("write_scope")]))
+    scope = (f"{reader} {'default' if len(readers) > 1 else 'defaults'} to read-only. Only when the user asks "
+             "for writing, pass the requested provider and "
+             "kind write-code. Check the writer's permissions in the result. " if readers else "") + wording("write_scope")
     model = wording("start_model", ", or ")
     defaults = wording("model_default", "; ")
     default_provider = ("Default: " + " when it is installed, otherwise ".join(readers) + ".") if readers else ""
@@ -16590,15 +16772,13 @@ def tool_schemas():
     blind = len(readers) > 1
     writer_family = wording("writer_family")
     writer_report = wording("writer_report")
-    reader_kind = "read-only kind" if writer_family else "kind"
     send_family = budget_family = ""
     if readers:
-        send_family = (f"With a {reader_kind} and no model or effort: only when the user named a model family"
+        send_family = (f"On {reader} with no model or effort, only when the user named a model family"
                        f"{family_hint()}, nouez's pick keeps to models whose id starts with it.")
-        budget_family = (f"Only when the user named a model family{family_hint()}: "
-                         + ("for read-only work, " if writer_family else "")
-                         + "suggest only models whose id starts with it. Pass the same to SendConsultantMessage.")
-    budget_options = " Ignored for write-code or a writer provider." if writer_report else ""
+        budget_family = (f"Only when the user named a model family{family_hint()}, suggest only models whose id "
+                         "starts with it. Pass the same to SendConsultantMessage.")
+    budget_options = wording("budget_options")
     review_hint = "Use revision=true with base to review branch changes together with uncommitted work. " if readers else ""
     return [
     {
@@ -16607,7 +16787,7 @@ def tool_schemas():
             "Get a consultant for a repo: reuse one that StartConsultant started there earlier "
             "(keeping its context), or start a new one. Call it for each consultation, with cwd, even if "
             "you don't remember one being open (earlier context may have been compacted). "
-            f"{selection} {optional_text(scope, after='. ')}None asks for approvals. "
+            f"{selection} {optional_text(scope.rstrip('. '), after='. ')}None asks for approvals. "
             f"{optional_text(wording('start_detail'), after=' ')}The user follows "
             "consultations on the status screen's consultations page (OpenStatusScreen). "
             f"{optional_text(wording('start_limits'), after=' ')}{optional_text(wording('user_sessions'), after=' ')}"
@@ -16616,12 +16796,15 @@ def tool_schemas():
         "inputSchema": {
             "type": "object",
             "properties": {
+                **({"kind": {"type": "string", "enum": kinds, "description": "Pass write-code and provider for a writer. "
+                             "Omit for the provider default. Reuse keeps the same role." if readers else
+                             "Only write-code is available."}} if kinds else {}),
                 "cwd": {"type": "string", "description": "Absolute path of the project the consultant works in. Pass your working directory. Default: the client's first workspace folder when it shares them, else the folder nouez started in."},
                 "model": {"type": "string", "description": f"Model for a new consultant{optional_text(model, ': ')}.{optional_text(defaults, ' Default: ', '.')} Ignored when an existing consultant is reused."},
                 "title": {"type": "string", "description": f"Title for a new consultant{wording('title_help')}. Ignored when an existing consultant is reused."},
                 "instructions": {"type": "string", "description": "Standing instructions for a new consultant's role. Ignored when an existing consultant is reused."},
                 "new": {"type": "boolean", "description": "Start a new session even though a consultant already works in this repo. Default false. Use only when the user asked for a separate consultant" + (", or for a blind second opinion as ConsultantBudget describes." if blind else ".")},
-                "provider": {"type": "string", **({"enum": providers} if providers else {}), "description": f"Which CLI the consultant runs on{optional_text(wording('provider_help', ', or '), ': ')}. {optional_text(default_provider, after=' ')}{optional_text(wording('provider_detail'), after=' ')}Reuse looks only among consultants of the same provider.{optional_text(explicit, ' ')}"},
+                "provider": {"type": "string", **({"enum": providers} if providers else {}), "description": f"Which CLI the consultant runs on{optional_text(wording('provider_help', ', or '), ': ')}. {optional_text(default_provider, after=' ')}{optional_text(wording('provider_detail'), after=' ')}Reuse keeps the same provider and role.{optional_text(explicit, ' ')}"},
                 "effort": {"type": "string", "description": " ".join(filter(None, [wording("effort_help"), wording("effort_refusal")])) or "No connected consultant accepts effort at start."},
             },
         },
@@ -16632,7 +16815,7 @@ def tool_schemas():
         "description": (
             f"List the consultants on this machine{optional_text(listed, ': ')}. Consultant rows give the name to pass to the other "
             "tools, title if set, project, model and state. Reviews needing attention come first: completed sends with no logged reply, "
-            "changes, no or incomplete verdicts from the last day, or turns running for ten minutes. Shows age, kind and verdict "
+            "changes, no or incomplete verdicts from the last day, or turns running for ten minutes. Writers follow, marked write-code. Shows age, kind and verdict "
             "without message text. Pass cwd to limit the list to one repo."
         ),
         "inputSchema": {
@@ -16666,7 +16849,7 @@ def tool_schemas():
             "properties": {
                 "to": TO_SCHEMA,
                 "message": {"type": "string", "description": "The message to send. Required" + (", except with second_opinion_of." if blind else ".")},
-                **({"second_opinion_of": {"type": "string", "description": "Instead of a message: the name of a consultant of the other provider whose review this is a blind second opinion on. nouez sends the first brief of that review as it was (and the same revision), so neither your findings nor the first consultant's reach this one; it must have had no messages yet (StartConsultant with new=true)."}} if blind else {}),
+                **({"second_opinion_of": {"type": "string", "description": "Instead of a message: the name of a read-only consultant of the other provider whose review this is a blind second opinion on. nouez sends the first brief of that review as it was (and the same revision), so neither your findings nor the first consultant's reach this one; it must be read-only and have had no messages yet (StartConsultant with new=true)."}} if blind else {}),
                 "from": {"type": "string", "description": "Sender label shown to the consultant, e.g. your session name. Default 'Claude Code'."},
                 "owner_words": {"type": "string", "description": "Optional: text the user typed, quoted exactly as they wrote it (never a summary). The consultant sees it in its own block, marked as the user's words, apart from your message."},
                 "revision": {"type": "boolean", "description": f"Optional: add a line with the consultant's repository commit, branch and number of uncommitted paths, and ask it to name that revision in its answer. With uncommitted changes, nouez also takes their diff (tracked changes and untracked files, leaving out binary files, untracked files over 256 KB and untracked files whose path looks like a secret), saves it in its cache folder under its SHA-256 and asks the consultant to review that diff.{optional_text(wording('revision_help'), ' ')} Use it for a review when the uncommitted work is all you will commit; otherwise put the staged diff in the message. Default false." if readers else "Revision reviews are unavailable with the connected consultants."},
@@ -16675,9 +16858,9 @@ def tool_schemas():
                 "model": {"type": "string", "maxLength": 200, "description": (optional_text(examples, "Model id for this message and later ones: ", ". Default: with neither model nor effort, nouez's pick for the kind (ConsultantBudget's suggestion, within this consultant's provider; for kind other, unchanged). Pass one only when the user asked for it" + ("; for another provider's suggestion, start a consultant on that provider." if blind else ".")) + optional_text(wording("message_model"), " ")).strip() or "Model id for the message."},
                 "effort": {"type": "string", "maxLength": 200, "description": (optional_text(effort[:1].upper() + effort[1:], after=" for this message and later ones, such as low, medium, high or xhigh; which levels exist depends on the model. Default: as for model. Pass one only when the user asked for it.") + optional_text(wording("message_effort"), " ")).strip() or "Reasoning effort for the message."},
                 "family": {"type": "string", "maxLength": 20, "description": " ".join(filter(None, (send_family, writer_family))) or NO_CONNECTOR},
-                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check and other, nouez then ranks the kind's picks by the card's groups on it."},
+                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check, write-code and other, nouez then ranks the kind's picks by the card's groups on it."},
                 "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, multi-document, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
-                "kind": {"type": "string", **({"enum": kinds} if kinds else {}), "description": "What kind of consultation this is" + (" (other when none fits)" if "other" in kinds else "") + ", also recorded in the user's usage log (nouez/usage-log.jsonl on this computer)." + optional_text(wording("review_help"), " ") + optional_text(wording("kind_help"), " ")},
+                "kind": {"type": "string", **({"enum": kinds} if kinds else {}), "description": "What kind of consultation this is" + (" (other when none fits)" if "other" in kinds else "") + ", also recorded in the user's usage log (nouez/usage-log.jsonl on this computer)." + optional_text(wording("review_help"), " ") + (" Use write-code only on a writer, without revision or a blind opinion. A writer takes no other kind." if readers else "") + optional_text(wording("kind_help"), " ")},
                 "reason": {"type": "string", "description": f"Optional: one line on why this consultant, model and effort, for the same log (up to {REASON_CHARS} characters). Never the message itself."},
                 "wait": wait_schema(SEND_WAIT_SECONDS),
             },
@@ -16915,7 +17098,7 @@ def tool_schemas():
         "description": (
             "Choose a consultant: call it before each consultation, with its kind. "
             + optional_text(writer_report, after=" ") + optional_text(writer_family, after=" ")
-            + (("For read-only work, it suggests the " if writer_report else "It suggests the ")
+            + (f"On {reader}, it suggests the "
                + "provider for StartConsultant and the model and effort for SendConsultantMessage, from "
                f"the CLIs installed, the models they list, the {optional_text(reader, after=' ')}usage left and "
                f"nouez's model card, and says when none has room. Without a kind, or with details, it also shows that usage: {subscriptions}, each window with its "
@@ -16927,10 +17110,10 @@ def tool_schemas():
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", **({"enum": kinds} if kinds else {}), "description": "The kind of consultation, for one suggestion with its notes. Default: one line for each kind."},
+                "kind": {"type": "string", **({"enum": kinds} if kinds else {}), "description": "The kind of consultation, for one suggestion with its notes. For write-code, pass the provider the user asked to write here and to StartConsultant with kind write-code."},
                 "provider": {"type": "string", **({"enum": providers} if providers else {}), "description": f"Only when the user named a provider{optional_text(wording('ask', ', '), ' (', ')')}: {'limit the budget to that provider' if writer_report else 'suggest a model and effort on that one'}.{optional_text(wording('budget_provider'), ' ')}"},
                 "family": {"type": "string", "maxLength": 20, "description": " ".join(filter(None, (budget_family, writer_family))) or NO_CONNECTOR},
-                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check and other, nouez then ranks the kind's picks by the card's groups on it."},
+                "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check, write-code and other, nouez then ranks the kind's picks by the card's groups on it."},
                 "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, multi-document, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
                 "revision": {"type": "boolean", "description": "Choose a model for a send with revision=true. As for a review, exclude Claude models. Default false." if readers else "Revision reviews are unavailable with the connected consultants."},
                 "details": {"type": "boolean", "description": "With a kind, also show each subscription's usage windows, the models and the benchmark scores. Default false: with a kind, only the suggestion and its notes." + budget_options},
@@ -17577,7 +17760,7 @@ SWITCHES = {
 }
 # Switches of earlier versions: a settings file may still hold them, and they are ignored there.
 REMOVED_SWITCHES = {"no_user_sessions": ONLY_OURS, "ask_user_session": ONLY_OURS,
-                    "working_consultants": "Consultants only read: 0.33 removed working consultants.",
+                    "working_consultants": "0.33 removed working consultants. Use kind write-code for a writer.",
                     "ask_trust": "0.33 records trust only for a folder inside a projects folder: a quiet one is "
                                  "trusted without a question, any other through TrustProject after its report, "
                                  "which the user's own Claude Code settings decide whether to ask about."}
@@ -20954,6 +21137,8 @@ def run_doctor():
                   "(OpenClaudeSession, ListClaudeSessions, CloseClaudeSession) work."
             + (f" Install {choices} to consult." if choices else ""))
     elif working:
+        say(None, f"{and_list(PROVIDER_TITLES[p] for p in installed if results[p])} can take write-code on request. "
+                  "StartConsultant reports writer permissions. Doctor doesn't test writes.")
         say(True, f"{working} of {len(installed)} installed consultant CLI(s) work"
             + (f"; StartConsultant uses {PROVIDER_TITLES[installed[0]]}" if installed[0] != readers[0] else "")
             + (": the problem above only matters for that CLI" if cli_problems and not (broken or unchecked_writers) else ""))
@@ -20961,11 +21146,11 @@ def run_doctor():
         problems += cli_problems or 1
     summary = f"{problems} problem(s) found." if problems else ""
     if working and (broken or unchecked_writers):
-        if writers:
-            writer_status = "works on " + and_list(writers)
-        else:
-            writer_status = "couldn't be verified" if unchecked_writers else "is unavailable"
-        summary += (" " if summary else "") + f"Read-only consultations work. Write-code {writer_status}."
+        summary += (" " if summary else "") + "Read-only consultations work. "
+        if broken:
+            summary += f"Write-code is unavailable on {and_list(broken)}."
+        if unchecked_writers:
+            summary += f" Write-code couldn't be verified on {and_list(unchecked_writers)}."
     elif not summary and (broken or unchecked_writers):
         summary = f"{cli_problems or 1} problem(s) found, for write-code consultations only."
     print(summary or "No problems found.")
