@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.43.0"
+SERVER_VERSION = "0.43.1"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -546,10 +546,10 @@ def unarchived(thread):
     return thread
 
 
-def saved_consultant(client, tid, root=None):
+def saved_consultant(client, tid):
     """The unloaded, unarchived bridge consultant tid (or 0.32 leftover), or None."""
     thread = read_thread(client, tid)
-    if thread and (is_bridge(thread) or is_leftover(thread)) and not archived(thread) and (not root or in_repo(thread, root)):
+    if thread and (is_bridge(thread) or is_leftover(thread)) and not archived(thread):
         thread["_loaded"] = False
         return thread
     return None
@@ -589,16 +589,20 @@ def started_by_nouez(summary):
     return summary.get("originator", CLIENT_NAME) == CLIENT_NAME
 
 
-def load_consultants(client, include_all=False, root=None, saved=True, want=None, fast=True):
+def load_consultants(client, include_all=False, root=None, saved=True, want=None, fast=True, writer_cwd=None):
     """Sessions loaded on the daemon, plus the consultants nouez started that the daemon has unloaded
     (it unloads idle sessions with no subscriber after about a minute), found in Codex's own list of
     sessions, never in the usage log: they are found the same with the log off. saved False: loaded
     ones only. want(id): read only the unloaded ones it accepts (resolve, looking for one name)."""
+    def in_scope(t):
+        # The writer's folder may be reached through a link or an 8.3 name outside root as spelled.
+        return not root or in_repo(t, root) or (writer_cwd and same_writer_folder(t, writer_cwd))
+
     ids = loaded_ids(client)
     consultants = []
     for tid in ids:
         thread = read_thread(client, tid)
-        if not thread or (root and not in_repo(thread, root)):
+        if not thread or not in_scope(thread):
             continue
         # Hide Codex-internal threads (subagents, guardian reviews) unless asked.
         if not include_all and (thread.get("ephemeral") or thread.get("parentThreadId")):
@@ -612,11 +616,11 @@ def load_consultants(client, include_all=False, root=None, saved=True, want=None
     for summary in saved_summaries(client, fast):
         tid = summary.get("id")
         if (not isinstance(tid, str) or tid in seen or not started_by_nouez(summary)
-                or (root and summary.get("cwd") and not in_repo(summary, root)) or (want and not want(tid))):
+                or (summary.get("cwd") and not in_scope(summary)) or (want and not want(tid))):
             continue
         seen.add(tid)
-        thread = saved_consultant(client, tid, root)
-        if thread:
+        thread = saved_consultant(client, tid)
+        if thread and in_scope(thread):
             consultants.append(thread)
     return consultants
 
@@ -1269,23 +1273,29 @@ def in_repo(thread, root):
     return bool(cwd) and is_under(cwd, root)
 
 
-def with_disk_look(client, threads, root=None, eligible=None):
-    """threads, plus the consultants Codex finds on disk when threads holds none of nouez's: Lee
+def with_disk_look(client, threads, root=None, eligible=None, writer_cwd=None):
+    """threads, plus the consultants Codex finds on disk when none in the index qualifies: Lee
     restored his sessions without Codex's index, and StartConsultant must reuse his consultant rather
-    than start a second one. It costs a second or two, only for a project with no consultant yet."""
+    than start a second one. It costs a second or two."""
     if any(is_bridge(t) and (eligible is None or eligible(t)) for t in threads):
         return threads
     known = {t["id"] for t in threads}
-    return threads + [t for t in load_consultants(client, root=root, fast=False) if t["id"] not in known]
+    return threads + [t for t in load_consultants(client, root=root, fast=False, writer_cwd=writer_cwd)
+                      if t["id"] not in known]
 
 
 def repo_consultants(client, cwd, writer=False):
     root = repo_root(cwd)
-    # The disk look also runs when the index holds only a neighbouring folder's consultant (outside git).
-    # Likewise when it holds only extras, which are never reused.
-    threads = with_disk_look(client, load_consultants(client, root=root), root,
-                             lambda t: codex_writer(t) == writer and same_project(t, cwd) and not is_extra("codex", t))
-    return root, [t for t in threads if in_repo(t, root)]
+    same_place = same_writer_folder if writer else same_project
+
+    def matches(t):
+        return codex_writer(t) == writer and same_place(t, cwd)
+
+    # A writer in another folder must not hide the requested writer on disk.
+    writer_cwd = cwd if writer else None
+    indexed = load_consultants(client, root=root, writer_cwd=writer_cwd)
+    threads = with_disk_look(client, indexed, root, lambda t: matches(t) and not is_extra("codex", t), writer_cwd)
+    return root, [t for t in threads if (matches(t) if is_bridge(t) else in_repo(t, root))]
 
 
 def format_threads(threads):
@@ -1362,11 +1372,8 @@ def start_codex_consultant(args, cwd):
     title_note = ""
     with contextlib.closing(CodexClient()) as client:
         if not new:
-            # Reuse before starting: a consultant already in this repo keeps its context, and a
-            # duplicate splits the conversation across sessions. A writer never becomes a reader.
             root, found = repo_consultants(client, cwd, writer)
-            existing = reuse_order("codex", [t for t in found if is_bridge(t) and codex_writer(t) == writer
-                                             and same_project(t, cwd)])
+            existing = reuse_order("codex", [t for t in found if is_bridge(t)])
             users = [t for t in found if not is_bridge(t)]
         if existing:
             thread = existing[0]
@@ -1388,7 +1395,8 @@ def start_codex_consultant(args, cwd):
             unmarked = mark_extra(thread["id"]) if new else None
             if unmarked:
                 title_note = (f"It couldn't be marked as a separate consultant ({unmarked}), so StartConsultant "
-                              "may reuse it, and it can become this project's main one.")
+                              "may reuse it" + (" in this folder." if writer else
+                                                ", and it can become this project's main one."))
             if args.get("title"):
                 try:
                     client.request("thread/name/set", {"threadId": thread["id"], "name": args["title"]})
@@ -1429,7 +1437,7 @@ def start_codex_consultant(args, cwd):
                + (f"    last turn: {describe_turn(recent[0])}\n" if recent else "")
                + ("    GetConsultantHistory lists its earlier turns.\n" if len(recent) > 1 else ""))
     return (
-        f"Using {name}, which already works in {root}; nothing new was started.\n"
+        f"Using {name}, which already works in {thread['cwd'] if writer else root}; nothing new was started.\n"
         + format_threads([thread]) + "\n"
         + access
         + history
@@ -3879,16 +3887,16 @@ def start_agy_consultant(args, cwd):
                           + (" or in %LOCALAPPDATA%\\agy\\bin" if os.name == "nt" else "") + ".")
     notice = safe_nouez_update_notice()
     notice = f"\n{notice}" if notice else ""
-    root, existing = records_in_repo(cwd, lambda: consultant_records(root=agy_root()))
+    root, existing = records_in_repo(cwd, lambda: consultant_records(root=agy_root()), writer)
     existing = reuse_order("antigravity", [r for r in existing if (r.get("writer") is True) == writer
-                                           and not is_leftover(r) and same_project(r, cwd)])
+                                           and not is_leftover(r)])
     if existing and not new:
         rec = existing[0]
         recent = agy_turns(rec["id"], REPLY_LOOKBACK)
         ignored = [k for k in ("model", "effort", "title", "instructions") if args.get(k)]
         others = existing[1:]
         count = f"{len(recent)}{'+' if len(recent) >= REPLY_LOOKBACK else ''} turn(s)"
-        return (f"Using {rec['name']}, which already works in {root}; nothing new was started.\n"
+        return (f"Using {rec['name']}, which already works in {rec['cwd'] if writer else root}; nothing new was started.\n"
                 + format_agy([rec]) + "\n"
                 + ("    write-code: your agy permissions, no approval prompts\n" if writer else "")
                 + f"    started: {when(rec.get('created')) or 'unknown'}; {count}\n"
@@ -4814,10 +4822,10 @@ def start_opencode_consultant(args, cwd):
     notice = f"\n{notice}" if notice else ""
     instructions = args.get("instructions") or ""
     title = args.get("title") if isinstance(args.get("title"), str) else None
-    # Under the lock: two sessions starting one for the same project at once get the same one.
+    # Under the lock: two sessions starting one for the same folder at once get the same one.
     with ConsultantLock(None, opencode_root(), OC_TITLE):
-        root, existing = records_in_repo(cwd, opencode_consultants)
-        existing = reuse_order("opencode", [r for r in existing if same_project(r, cwd)])
+        _, existing = records_in_repo(cwd, opencode_consultants, True)
+        existing = reuse_order("opencode", existing)
         if new or not existing:
             if not isinstance(instructions, str):
                 raise BridgeError("`instructions` must be a string.")
@@ -4837,7 +4845,7 @@ def start_opencode_consultant(args, cwd):
         ignored = [k for k in ("model", "effort", "title", "instructions") if args.get(k)]
         others = existing[1:]
         count = f"{len(recent)}{'+' if len(recent) >= REPLY_LOOKBACK else ''} turn(s)"
-        return (f"Using {rec['name']}, which already works in {root}; nothing new was started.\n"
+        return (f"Using {rec['name']}, which already works in {rec['cwd']}; nothing new was started.\n"
                 + format_opencode([rec]) + "\n"
                 + f"    started: {when(rec.get('created')) or 'unknown'}; {count}\n"
                 + (f"    last turn: {describe_turn(recent[0])}\n" if recent else "")
@@ -9613,8 +9621,8 @@ def is_under(path, root):
 
 def repo_root(path):
     """Where consultants for `path` are looked for: its git work tree. Outside git, the Claude Code
-    workspace folder (MCP root) that contains it, failing that `path` itself. StartConsultant still
-    reuses only a consultant of the same project (same_project): outside git, the same exact folder."""
+    workspace folder (MCP root) that contains it, failing that `path` itself. Reuse requires the
+    exact folder for all writers and for readers outside git."""
     path = os.path.abspath(path)
     found = git_root(path)
     if found:
@@ -13244,12 +13252,14 @@ def consultant_name(cwd, cid, taken=(), *, prefix):
     return f"{prefix}{base}-{cid}".lower()
 
 
-def records_in_repo(cwd, read):
+def records_in_repo(cwd, read, writer=False):
     """(cwd's repo_root, the consultants `read()` returns, one connector's, working in it). The
     records are read after repo_root, which can wait on the client's roots/list, so a consultant
     another session started meanwhile is among them."""
     root = repo_root(cwd)
-    return root, [r for r in read() if r.get("cwd") and is_under(r["cwd"], root)]
+    if writer:  # a link to cwd can be outside the root as spelled
+        return root, [r for r in read() if same_writer_folder(r, cwd)]
+    return root, [r for r in read() if r.get("cwd") and is_under(r["cwd"], root) and same_project(r, cwd)]
 
 
 def record_is_extra(rec):
@@ -13478,11 +13488,18 @@ def consultant_group(cwd):
 
 
 def same_project(item, cwd):
-    """Whether StartConsultant may reuse item from cwd: same git work tree, or outside git the same
+    """Whether StartConsultant may reuse a reader from cwd: same git work tree, or outside git the same
     exact folder, so a neighbour folder's consultant (its files, its history) is never handed over.
     Not one whose folder is gone: a deleted worktree inside the project reads as the project itself."""
     return (isinstance(item.get("cwd"), str) and bool(item["cwd"]) and os.path.isdir(item["cwd"])
             and consultant_group(item["cwd"]) == consultant_group(cwd))
+
+
+def same_writer_folder(item, cwd):
+    """A writer resolves relative paths from its own folder, even inside a git work tree."""
+    folder = item.get("cwd")
+    return (isinstance(folder, str) and bool(folder) and os.path.isdir(folder)
+            and (same_folder(folder, cwd) or _same_entry(folder, cwd)))
 
 
 def project_mains(provider, items):
@@ -16784,8 +16801,8 @@ def tool_schemas():
     {
         "name": "StartConsultant",
         "description": (
-            "Get a consultant for a repo: reuse one that StartConsultant started there earlier "
-            "(keeping its context), or start a new one. Call it for each consultation, with cwd, even if "
+            "Reuse a consultant in this repo (keeping its context) or start a new one. "
+            "Writers are reused only in the same folder. Call it for each consultation, with cwd, even if "
             "you don't remember one being open (earlier context may have been compacted). "
             f"{selection} {optional_text(scope.rstrip('. '), after='. ')}None asks for approvals. "
             f"{optional_text(wording('start_detail'), after=' ')}The user follows "
@@ -16803,7 +16820,7 @@ def tool_schemas():
                 "model": {"type": "string", "description": f"Model for a new consultant{optional_text(model, ': ')}.{optional_text(defaults, ' Default: ', '.')} Ignored when an existing consultant is reused."},
                 "title": {"type": "string", "description": f"Title for a new consultant{wording('title_help')}. Ignored when an existing consultant is reused."},
                 "instructions": {"type": "string", "description": "Standing instructions for a new consultant's role. Ignored when an existing consultant is reused."},
-                "new": {"type": "boolean", "description": "Start a new session even though a consultant already works in this repo. Default false. Use only when the user asked for a separate consultant" + (", or for a blind second opinion as ConsultantBudget describes." if blind else ".")},
+                "new": {"type": "boolean", "description": "Start a new session even if a consultant could be reused. Default false. Use only when the user asked for a separate consultant" + (", or for a blind second opinion as ConsultantBudget describes." if blind else ".")},
                 "provider": {"type": "string", **({"enum": providers} if providers else {}), "description": f"Which CLI the consultant runs on{optional_text(wording('provider_help', ', or '), ': ')}. {optional_text(default_provider, after=' ')}{optional_text(wording('provider_detail'), after=' ')}Reuse keeps the same provider and role.{optional_text(explicit, ' ')}"},
                 "effort": {"type": "string", "description": " ".join(filter(None, [wording("effort_help"), wording("effort_refusal")])) or "No connected consultant accepts effort at start."},
             },
