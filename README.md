@@ -25,9 +25,9 @@ A Claude Code plugin for Windows. It lets you:
    ```
 
    Confirm the marketplace, and choose to install it for you (user scope), so the phone gets nouez too. If `/nouez:setup` isn't offered afterwards, type `/reload-plugins`.
-2. Type `/nouez:setup`. It shows what it would change and asks everything in one go: with the phone or consultants only, a status line if you have none, plugin auto-update, and your projects folder.
+2. Type `/nouez:setup`. It shows what it would change and asks everything in one go: with the phone or consultants only, what to call this computer in the Claude app, a status line if you have none, plugin auto-update, and your projects folder.
 3. With the phone, setup may open a Claude Code window once, for Claude Code's question about trusting the dispatcher's folder (and Remote Control's first-time question). Answer it there and say "done". Setup then makes the dispatcher start each time you sign in to Windows.
-4. In the Claude app, open the session on `dispatcher` and ask "Which sessions are open?"
+4. In the Claude app, open the session on `dispatcher` (or `dispatcher work`, with the name you gave this computer) and ask "Which sessions are open?"
 
 To remove nouez, run `/nouez:uninstall`, then uninstall it in `/plugin`.
 
@@ -35,7 +35,7 @@ To remove nouez, run `/nouez:uninstall`, then uninstall it in `/plugin`.
 
 For a few fixed folders, the Claude desktop app may be enough: while it is open, it lets your phone start sessions in folders you added at the computer. The dispatcher also opens other projects, trusts folders inside your projects folders, reopens old conversations and closes stuck sessions.
 
-In the Claude app, start a session on `dispatcher`, the name your computer shows up under. The first time, it offers to set up the phone and the folders that hold your projects. Then ask:
+In the Claude app, start a session on `dispatcher`, the name your computer shows up under (`dispatcher work`, say, when you named it in setup: with nouez on two computers, each shows under its own name, and a session you open runs on the computer you picked). The first time, it offers to set up the phone and the folders that hold your projects. Then ask:
 
 > Which projects do I have?
 

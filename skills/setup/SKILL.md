@@ -11,7 +11,7 @@ updates. Below, `NOUEZ` stands for `py -3 -I "${CLAUDE_PLUGIN_DATA}/app/server.p
 `${CLAUDE_PLUGIN_DATA}` wasn't filled in above, the folder is the one under
 `~/.claude/plugins/data/` whose name starts with `nouez-`.
 
-The user should have to type nothing in a terminal, and answer all of setup's choices at once.
+The user should have to type nothing in a terminal, and answer setup's choices in one box, plus the computer's name in a second one with the phone (a box holds four questions at most).
 
 1. **Look first, change nothing.** Run `NOUEZ setup --dry-run`, `NOUEZ doctor` and
    `NOUEZ dispatcher status`. When no dispatcher is installed, also run
@@ -55,6 +55,13 @@ The user should have to type nothing in a terminal, and answer all of setup's ch
      up to three of the folders it lists (those holding the most projects), and "Choose later, from
      the phone". Name any others above the box, so the user can type one. The phone records trust
      only inside a picked folder.
+   **Computer name**, only when they chose the phone (or to update the dispatcher), in a second
+   question box after that one: what the Claude app should call this computer, so two computers
+   with nouez can be told apart. Options: the name `dispatcher status` gives (keep it), then, when
+   it is plain `dispatcher`, "dispatcher work" and "dispatcher home" as examples, or when it has a
+   word, plain "dispatcher"; the user can type their own word. A word is letters, digits, spaces,
+   `.`, `_` or `-`. With "Apply settings only; keep the dispatcher running", don't ask: the name
+   applies only when the dispatcher is installed or updated.
 4. **Apply.** Run `NOUEZ setup`, with `--statusline` and `--auto-update` as they chose. It backs up
    the settings file and keeps a status line of the user's own.
 5. **The phone**, when they chose it. Run `NOUEZ dispatcher setup`, with `--projects DIR` for a
@@ -68,7 +75,8 @@ The user should have to type nothing in a terminal, and answer all of setup's ch
    question has to be answered once there, at the computer: a server started at sign-in has no one
    to answer it: open the setup window (below) first.
    Then, trusted or not before, run `NOUEZ dispatcher install` (for an installed one, with its
-   folder). If it still says the folder isn't trusted, say so and offer to open the window again.
+   folder), with `--label WORD` for a new computer name (the word after "dispatcher "), or
+   `--no-label` to go back to plain `dispatcher`; without either it keeps its name. If it still says the folder isn't trusted, say so and offer to open the window again.
    Run `NOUEZ dispatcher status`; if it isn't connected yet, run it once more after about 20
    seconds. Still not connected: read the end of the `dispatcher-claude.log` it names, then open
    the setup window, whatever the log shows (Remote Control asks a question the first time it is
@@ -86,7 +94,7 @@ The user should have to type nothing in a terminal, and answer all of setup's ch
    ended; if its window is still on the screen, ask the user to close it.
 6. **Finish.** Report only what needs the user: doctor's problems and the notes they can act on,
    each with its fix. Give the setup guide's link that `NOUEZ setup` prints last. With the phone set
-   up, tell them to open the session on `dispatcher` in the Claude app and ask "Which sessions are
+   up, tell them to open the session on the name `dispatcher status` gives in the Claude app and ask "Which sessions are
    open?": its answer shows it all works.
    After an update of nouez (not a first install), tell them to run /reload-plugins in this
    session, or start a new one: their other open sessions on the plugin then move to the new nouez

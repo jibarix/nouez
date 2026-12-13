@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.43.1"
+SERVER_VERSION = "0.44.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -15998,6 +15998,8 @@ def settings_text():
     return "\n".join([f"nouez's settings file: {where}{note}",
                       "Switches (an environment variable that is set wins over the file):", switches_text(),
                       roots[:1].upper() + roots[1:] + ".",
+                      f"The dispatcher's name in the Claude app: {dispatcher_name_now()} "
+                      "(at the computer, `server.py dispatcher install --label TEXT` changes it).",
                       "Phone setup: " + ("done." if value.get("setup_done") is True else "not done yet.")])
 
 
@@ -17559,8 +17561,7 @@ def run_status(argv, timeout=20, raw=False):
 # own, the dispatcher, so the Claude phone app always has this computer to start a session on, and
 # through nouez's session tools every project on it (README, "From your phone").
 
-DISPATCHER_NAME = "dispatcher"  # the name the app shows this computer's server by
-DISPATCHER_ARGS = ("remote-control", "--name", DISPATCHER_NAME, "--spawn", "same-dir")  # no spawn-mode question
+DISPATCHER_NAME = "dispatcher"  # the dispatcher's folder, and the name the app shows its server by with no label
 DISPATCHER_TASK = "nouez dispatcher"  # the scheduled task that starts it at sign-in
 DISPATCHER_FIRST_WAIT = 30          # seconds before the first restart
 DISPATCHER_MAX_WAIT = 15 * 60       # the longest wait between restarts
@@ -17594,14 +17595,16 @@ RECONNECTED_LINE = re.compile(r"\[\d{2}:\d{2}:\d{2}\] Reconnected after \d[\d.]*
 PYTHON_NAME = re.compile(r"pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?", re.I)  # the program a sign-in start runs
 DISPATCHER_USAGE = ("usage: server.py dispatcher setup [--folder DIR] [--projects DIR]... [--no-projects] [--dry-run] "
                     "[--statusline]\n"
-                    "       server.py dispatcher install [--folder DIR] [--projects DIR]... [--no-projects] [--dry-run] "
-                    "[--force]\n"
+                    "       server.py dispatcher install [--folder DIR] [--projects DIR]... [--no-projects] "
+                    "[--label TEXT | --no-label] [--dry-run] [--force]\n"
                     "       server.py dispatcher uninstall [--dry-run]\n"
                     "       server.py dispatcher status\n"
                     "       server.py dispatcher run [--folder DIR] [--projects DIR]... [--no-projects] [--config-dir DIR] "
                     "[--sign-in]   (what install starts)\n"
                     "--projects names a folder that holds projects (once for each, up to 20): the phone can open and "
-                    "trust projects inside. Without it, the folder above --folder is the one.")
+                    "trust projects inside. Without it, the folder above --folder is the one.\n"
+                    "--label names this computer in the Claude app (\"dispatcher work\"); --no-label goes back to "
+                    "\"dispatcher\". Without either, the name stays.")
 DISPATCHER_CLAUDE_MD = """\
 # Dispatcher
 
@@ -17775,6 +17778,32 @@ SWITCHES = {
                      "OpenClaudeSession opens its windows hidden, but for a session that may wait for an answer at "
                      "the computer (ShowClaudeWindow shows or hides one)"),
 }
+
+
+def dispatcher_server_name(label=None):
+    """The name the Claude app shows this computer's dispatcher by: "dispatcher", or with the
+    computer's label (install --label), "dispatcher <label>", so two computers can be told apart."""
+    return f"{DISPATCHER_NAME} {label}" if label else DISPATCHER_NAME
+
+
+def dispatcher_label_ok(label):
+    """Whether `label` can name a computer: starting with a letter or digit, with no space at the
+    end, and with "dispatcher " before it a session name claude takes safely (CLAUDE_SESSION_NAME)."""
+    return (isinstance(label, str) and label == label.strip() and re.match(r"[^\W_]", label) is not None
+            and CLAUDE_SESSION_NAME.fullmatch(dispatcher_server_name(label)) is not None)
+
+
+def dispatcher_args(name):
+    """claude's arguments for the dispatcher's server named `name`; same-dir: no spawn-mode question."""
+    return ("remote-control", "--name", name, "--spawn", "same-dir")
+
+
+def recorded_label():
+    """The computer's label nouez's settings file keeps (install --label), or None."""
+    value, state = read_settings()
+    return value.get("dispatcher_label") if state == "ok" else None
+
+
 # Switches of earlier versions: a settings file may still hold them, and they are ignored there.
 REMOVED_SWITCHES = {"no_user_sessions": ONLY_OURS, "ask_user_session": ONLY_OURS,
                     "working_consultants": "0.33 removed working consultants. Use kind write-code for a writer.",
@@ -17810,6 +17839,8 @@ def settings_shape(data):
                     and entry.get("from") in ROOT_SOURCES):
                 return None
     if not isinstance(data.get("setup_done", False), bool):
+        return None
+    if "dispatcher_label" in data and not dispatcher_label_ok(data["dispatcher_label"]):
         return None
     return data
 
@@ -17957,7 +17988,8 @@ def settings_reset(out=print):
         out(f"Couldn't reset nouez's settings: {e}")
         return 1
     out(f"Moved {path} to {aside}. Every switch now reads its default (its environment variable still wins), and "
-        "the dispatcher's projects folders are unpicked: pick them from the phone, or with `server.py dispatcher "
+        "the dispatcher's projects folders are unpicked and its name is \"dispatcher\" from its next start: pick "
+        "the folders from the phone, or with `server.py dispatcher "
         "install --projects DIR` (a sign-in start installed before 0.29 that names `--projects` or `--no-projects` "
         "records those again when the dispatcher next starts).")
     return 0
@@ -18141,8 +18173,8 @@ def dispatcher_options(argv, allowed):
     is given (the folder above the dispatcher's is then its projects folder: dispatcher_roots),
     else the list of folders, [] for --no-projects."""
     opts = {"folder": None, "config-dir": None, "projects": None, "dry-run": False, "force": False,
-            "sign-in": False, "statusline": False}
-    none = False
+            "sign-in": False, "statusline": False, "label": None}
+    none = no_label = False
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -18158,6 +18190,16 @@ def dispatcher_options(argv, allowed):
         elif arg == "--no-projects" and "projects" in allowed:
             none = True
             i += 1
+        elif arg == "--label" and "label" in allowed and i + 1 < len(argv):
+            if not dispatcher_label_ok(argv[i + 1]):
+                raise ValueError(f"--label {argv[i + 1]!r} can't name the computer: use letters, digits, spaces, "
+                                 f". _ or -, starting with a letter or digit, up to "
+                                 f"{63 - len(DISPATCHER_NAME)} characters")
+            opts["label"] = argv[i + 1]
+            i += 2
+        elif arg == "--no-label" and "label" in allowed:
+            no_label = True
+            i += 1
         elif arg in ("--dry-run", "--force", "--sign-in", "--statusline") and arg[2:] in allowed:
             opts[arg[2:]] = True
             i += 1
@@ -18167,6 +18209,10 @@ def dispatcher_options(argv, allowed):
         raise ValueError("--no-projects can't be given with --projects")
     if none:
         opts["projects"] = []
+    if no_label and opts["label"] is not None:
+        raise ValueError("--no-label can't be given with --label")
+    if no_label:
+        opts["label"] = ""
     if opts["projects"] and len(opts["projects"]) > DISPATCHER_ROOTS_MAX:
         raise ValueError(f"--projects can be given at most {DISPATCHER_ROOTS_MAX} times")
     folder = os.path.expanduser(opts["folder"] or dispatcher_default_folder())
@@ -18537,12 +18583,12 @@ class DispatcherState:
         with self.lock:
             return self._write(changes)
 
-    def begin(self, pid):
-        """A run of claude, process `pid`, has started; its number."""
+    def begin(self, pid, name=DISPATCHER_NAME):
+        """A run of claude, process `pid`, named `name` in the Claude app, has started; its number."""
         with self.lock:
             self.run += 1
-            self._write({"phase": "connecting", "claude_pid": pid, "connected": False, "connected_since": None,
-                         "next_start": None})
+            self._write({"phase": "connecting", "claude_pid": pid, "name": name, "connected": False,
+                         "connected_since": None, "next_start": None})
             return self.run
 
     def end(self, code):
@@ -18643,8 +18689,9 @@ def run_dispatcher_once(folder, stop, state, popen=subprocess.Popen, config_dir=
         dispatcher_log(f"can't make a job to end claude with the supervisor ({e})")
         return None
     began = time.monotonic()
+    name = dispatcher_server_name(recorded_label())  # read at each start: install --label applies at the next
     try:
-        proc = popen([exe, *DISPATCHER_ARGS], **kwargs)
+        proc = popen([exe, *dispatcher_args(name)], **kwargs)
     except OSError as e:
         dispatcher_log(f"couldn't start claude: {e}")
         job.close()
@@ -18654,11 +18701,11 @@ def run_dispatcher_once(folder, stop, state, popen=subprocess.Popen, config_dir=
         # Untied, it would outlive the supervisor, and the next start would find the computer's
         # server name taken: end it rather than leave it behind.
         tied = job.assign(proc) and job.resume(proc)
-        run = state.begin(proc.pid)
+        run = state.begin(proc.pid, name)
         if not tied:
             dispatcher_log("couldn't tie claude to the supervisor; ending it")
         else:
-            dispatcher_log(f"claude started (pid {proc.pid}) in {folder}")
+            dispatcher_log(f"claude started (pid {proc.pid}) in {folder}, named \"{name}\"")
             linked = threading.Event()
             reader = threading.Thread(target=dispatcher_output, args=(proc.stdout, state, linked, run), daemon=True)
             reader.start()
@@ -18873,8 +18920,10 @@ def dispatcher_summary(running, state, now=None):
                                                  if state.get("phase") not in (None, "stopped")
                                                  and number(state.get("last_exit_at")) is not None else "")
     phase = state.get("phase")
+    name = state.get("name")
     if phase == "connected":
-        return f"connected to Remote Control since {clock(state.get('connected_since'))}"
+        return ("connected to Remote Control" + (f" as \"{name}\"" if isinstance(name, str) else "")
+                + f" since {clock(state.get('connected_since'))}")
     if phase == "reconnecting":
         return "running, reconnecting to Remote Control"
     if phase == "waiting":
@@ -19769,7 +19818,7 @@ def dispatcher_setup(folder, dry_run=False, out=print, projects=None, statusline
     elif registered is None:
         out("Couldn't read Claude Code's settings to check that nouez is registered there.")
     trusted = dispatcher_trusted(folder)
-    command = shlex.join(["claude", *DISPATCHER_ARGS])
+    command = shlex.join(["claude", *dispatcher_args(dispatcher_server_name(recorded_label()))])
     if not trusted:
         where = f"in PowerShell: Set-Location -LiteralPath {powershell_quoted(folder)}"
         out(f"\nNext, once, {where}, run `claude`, answer Claude Code's question about trusting the "
@@ -20214,14 +20263,16 @@ def install_windows(argv, folder, config_dir, since, dry_run, out):
     return started
 
 
-def dispatcher_install(folder, dry_run=False, force=False, out=print, projects=None):
+def dispatcher_install(folder, dry_run=False, force=False, out=print, projects=None, label=None):
     """`server.py dispatcher install`: start the supervisor at sign-in (a scheduled task), stop the
     one running, if any, and start the new one now. Checks first that it can connect without anyone at the computer, unless
     force. From checking whose the sign-in start is to seeing the new supervisor run, it holds
     dispatcher-install.lock, which that supervisor waits for before it starts claude, so an
     uninstall can't come in between. `projects` as dispatcher_options gives it: named, they replace
     the projects folders nouez's settings file keeps; with none named, those stay (settle_roots),
-    recorded under the lock before the running supervisor is stopped. Exit code."""
+    recorded under the lock before the running supervisor is stopped. `label`, the computer's name in
+    the Claude app ("dispatcher <label>"): given, it replaces the recorded one ("" removes it); None
+    keeps it. Exit code."""
     claude = dispatcher_claude()
     config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or None
     python = pythonw_path()
@@ -20277,6 +20328,7 @@ def dispatcher_install(folder, dry_run=False, force=False, out=print, projects=N
                 return 1
             # before the running supervisor stops: one from before 0.29 holds the projects folders to keep
             out(roots_said(settle_roots(folder, config_dir, projects, dry_run), folder))
+            out(label_said(settle_label(label, dry_run)))
             started = install_windows(argv, folder, config_dir, since, dry_run, out)
             if started is None:
                 return 1
@@ -20458,6 +20510,47 @@ def projects_text(record):
             + ("; only the computer changes them" if record.get("locked") else ""))
 
 
+def dispatcher_name_text(running, state):
+    """The dispatcher's name in the Claude app: the one the running claude started with, and the
+    recorded label's when that differs (it applies from claude's next start)."""
+    want = dispatcher_server_name(recorded_label())
+    shown = (state or {}).get("name") if running else None
+    if isinstance(shown, str) and shown != want:
+        return f"{shown} (\"{want}\" from claude's next start)"
+    return want
+
+
+def dispatcher_name_now():
+    """dispatcher_name_text for the dispatcher as it is now; the recorded name when its state can't be read."""
+    try:
+        running, state = dispatcher_status()
+    except Exception as e:  # only a description
+        log("dispatcher name:", repr(e))
+        running, state = False, None
+    return dispatcher_name_text(running, state)
+
+
+def settle_label(label, dry_run=False):
+    """Record `label` (dispatcher_install) in nouez's settings file, unless None or dry_run; the
+    label in effect (with dry_run, the one that would be), or None for none."""
+    if label is None:
+        return recorded_label()
+    if not dry_run:
+        def change(s):
+            if label:
+                s["dispatcher_label"] = label
+            else:
+                s.pop("dispatcher_label", None)
+        update_settings(change)
+    return label or None
+
+
+def label_said(label):
+    """What install says of the computer's name in the Claude app."""
+    return (f"The Claude app shows this computer's dispatcher as \"{dispatcher_server_name(label)}\""
+            + ("" if label else " (`--label work`, say, names it after this computer)") + ".")
+
+
 def roots_said(record, folder):
     """What setup and install say of the projects folders recorded (settle_roots)."""
     folders = record.get("folders") or []
@@ -20476,6 +20569,7 @@ def dispatcher_status_text(out=print):
     installed = dispatcher_installed()
     out(f"Dispatcher: {dispatcher_summary(running, state)}.")
     out(f"Folder: {folder}")
+    out(f"Name in the Claude app: {dispatcher_name_text(running, state)}")
     record = recorded_roots()
     record = roots_from_supervisor() if record is None and running else record
     text = projects_text(record)
@@ -20629,7 +20723,7 @@ def script_paths_report(settings):
 
 def run_dispatcher(argv):
     """`server.py dispatcher setup|install|uninstall|status|run`."""
-    allowed = {"setup": {"folder", "projects", "dry-run", "statusline"}, "install": {"folder", "projects", "dry-run", "force"},
+    allowed = {"setup": {"folder", "projects", "dry-run", "statusline"}, "install": {"folder", "projects", "dry-run", "force", "label"},
                "uninstall": {"dry-run"}, "status": set(), "run": {"folder", "projects", "config-dir", "sign-in"}}
     sub = argv[0] if argv else ""
     if sub not in allowed:
@@ -20649,7 +20743,8 @@ def run_dispatcher(argv):
         return dispatcher_setup(opts["folder"], opts["dry-run"], projects=opts["projects"],
                                 statusline=opts["statusline"], ask=input)
     if sub == "install":
-        return dispatcher_install(opts["folder"], opts["dry-run"], opts["force"], projects=opts["projects"])
+        return dispatcher_install(opts["folder"], opts["dry-run"], opts["force"], projects=opts["projects"],
+                                  label=opts["label"])
     if sub == "uninstall":
         return dispatcher_uninstall(opts["dry-run"])
     return dispatcher_status_text()
