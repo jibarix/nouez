@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.44.0"
+SERVER_VERSION = "0.44.1"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -15998,8 +15998,8 @@ def settings_text():
     return "\n".join([f"nouez's settings file: {where}{note}",
                       "Switches (an environment variable that is set wins over the file):", switches_text(),
                       roots[:1].upper() + roots[1:] + ".",
-                      f"The dispatcher's name in the Claude app: {dispatcher_name_now()} "
-                      "(at the computer, `server.py dispatcher install --label TEXT` changes it).",
+                      f"The name nouez gives the dispatcher: {dispatcher_name_now()} (at the computer, "
+                      "`server.py dispatcher install --label TEXT` changes it). " + DISPATCHER_TITLE_NOTE,
                       "Phone setup: " + ("done." if value.get("setup_done") is True else "not done yet.")])
 
 
@@ -17603,7 +17603,8 @@ DISPATCHER_USAGE = ("usage: server.py dispatcher setup [--folder DIR] [--project
                     "[--sign-in]   (what install starts)\n"
                     "--projects names a folder that holds projects (once for each, up to 20): the phone can open and "
                     "trust projects inside. Without it, the folder above --folder is the one.\n"
-                    "--label names this computer in the Claude app (\"dispatcher work\"); --no-label goes back to "
+                    "--label names this computer's dispatcher (\"dispatcher work\") for a new session in the Claude app; "
+                    "a session the app already lists keeps its title (rename it there). --no-label goes back to "
                     "\"dispatcher\". Without either, the name stays.")
 DISPATCHER_CLAUDE_MD = """\
 # Dispatcher
@@ -17781,8 +17782,9 @@ SWITCHES = {
 
 
 def dispatcher_server_name(label=None):
-    """The name the Claude app shows this computer's dispatcher by: "dispatcher", or with the
-    computer's label (install --label), "dispatcher <label>", so two computers can be told apart."""
+    """The name nouez gives claude for this computer's dispatcher: "dispatcher", or with the
+    computer's label (install --label), "dispatcher <label>", so two computers can be told apart. The
+    Claude app shows it for a new session; a reattached one keeps its title."""
     return f"{DISPATCHER_NAME} {label}" if label else DISPATCHER_NAME
 
 
@@ -17988,7 +17990,7 @@ def settings_reset(out=print):
         out(f"Couldn't reset nouez's settings: {e}")
         return 1
     out(f"Moved {path} to {aside}. Every switch now reads its default (its environment variable still wins), and "
-        "the dispatcher's projects folders are unpicked and its name is \"dispatcher\" from its next start: pick "
+        "the dispatcher's projects folders are unpicked and nouez names it \"dispatcher\" from its next start: pick "
         "the folders from the phone, or with `server.py dispatcher "
         "install --projects DIR` (a sign-in start installed before 0.29 that names `--projects` or `--no-projects` "
         "records those again when the dispatcher next starts).")
@@ -18920,10 +18922,8 @@ def dispatcher_summary(running, state, now=None):
                                                  if state.get("phase") not in (None, "stopped")
                                                  and number(state.get("last_exit_at")) is not None else "")
     phase = state.get("phase")
-    name = state.get("name")
     if phase == "connected":
-        return ("connected to Remote Control" + (f" as \"{name}\"" if isinstance(name, str) else "")
-                + f" since {clock(state.get('connected_since'))}")
+        return f"connected to Remote Control since {clock(state.get('connected_since'))}"
     if phase == "reconnecting":
         return "running, reconnecting to Remote Control"
     if phase == "waiting":
@@ -20270,8 +20270,8 @@ def dispatcher_install(folder, dry_run=False, force=False, out=print, projects=N
     dispatcher-install.lock, which that supervisor waits for before it starts claude, so an
     uninstall can't come in between. `projects` as dispatcher_options gives it: named, they replace
     the projects folders nouez's settings file keeps; with none named, those stay (settle_roots),
-    recorded under the lock before the running supervisor is stopped. `label`, the computer's name in
-    the Claude app ("dispatcher <label>"): given, it replaces the recorded one ("" removes it); None
+    recorded under the lock before the running supervisor is stopped. `label`, the computer's name for
+    the dispatcher ("dispatcher <label>"): given, it replaces the recorded one ("" removes it); None
     keeps it. Exit code."""
     claude = dispatcher_claude()
     config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or None
@@ -20510,9 +20510,14 @@ def projects_text(record):
             + ("; only the computer changes them" if record.get("locked") else ""))
 
 
+DISPATCHER_TITLE_NOTE = ("The Claude app shows it for a new dispatcher session; a session the app "
+                         "already lists keeps its title, so rename that one in the app.")
+
+
 def dispatcher_name_text(running, state):
-    """The dispatcher's name in the Claude app: the one the running claude started with, and the
-    recorded label's when that differs (it applies from claude's next start)."""
+    """The name nouez gives claude (`--name`): the one the running claude started with, and the
+    recorded label's when that differs (it applies from claude's next start). Claude Code reattaches
+    the folder's earlier Remote Control session at a restart, and that session keeps its title."""
     want = dispatcher_server_name(recorded_label())
     shown = (state or {}).get("name") if running else None
     if isinstance(shown, str) and shown != want:
@@ -20546,9 +20551,10 @@ def settle_label(label, dry_run=False):
 
 
 def label_said(label):
-    """What install says of the computer's name in the Claude app."""
-    return (f"The Claude app shows this computer's dispatcher as \"{dispatcher_server_name(label)}\""
-            + ("" if label else " (`--label work`, say, names it after this computer)") + ".")
+    """What install says of the name it gives claude."""
+    return (f"nouez names the dispatcher \"{dispatcher_server_name(label)}\""
+            + ("" if label else " (`--label work`, say, names it after this computer)") + ". "
+            + DISPATCHER_TITLE_NOTE)
 
 
 def roots_said(record, folder):
@@ -20569,7 +20575,7 @@ def dispatcher_status_text(out=print):
     installed = dispatcher_installed()
     out(f"Dispatcher: {dispatcher_summary(running, state)}.")
     out(f"Folder: {folder}")
-    out(f"Name in the Claude app: {dispatcher_name_text(running, state)}")
+    out(f"Name nouez gives it: {dispatcher_name_text(running, state)}. {DISPATCHER_TITLE_NOTE}")
     record = recorded_roots()
     record = roots_from_supervisor() if record is None and running else record
     text = projects_text(record)

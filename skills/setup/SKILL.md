@@ -61,7 +61,9 @@ The user should have to type nothing in a terminal, and answer setup's choices i
    it is plain `dispatcher`, "dispatcher work" and "dispatcher home" as examples, or when it has a
    word, plain "dispatcher"; the user can type their own word. A word is letters, digits, spaces,
    `.`, `_` or `-`. With "Apply settings only; keep the dispatcher running", don't ask: the name
-   applies only when the dispatcher is installed or updated.
+   applies only when the dispatcher is installed or updated. The name is the one nouez gives a new
+   Remote Control session: when Claude Code reconnects the dispatcher to a session the app already
+   lists, that session keeps its title until the user renames it in the app.
 4. **Apply.** Run `NOUEZ setup`, with `--statusline` and `--auto-update` as they chose. It backs up
    the settings file and keeps a status line of the user's own.
 5. **The phone**, when they chose it. Run `NOUEZ dispatcher setup`, with `--projects DIR` for a
@@ -94,8 +96,9 @@ The user should have to type nothing in a terminal, and answer setup's choices i
    ended; if its window is still on the screen, ask the user to close it.
 6. **Finish.** Report only what needs the user: doctor's problems and the notes they can act on,
    each with its fix. Give the setup guide's link that `NOUEZ setup` prints last. With the phone set
-   up, tell them to open the session on the name `dispatcher status` gives in the Claude app and ask "Which sessions are
-   open?": its answer shows it all works.
+   up, tell them to open the dispatcher's session in the Claude app and ask "Which sessions are
+   open?": its answer shows it all works. If the app still lists it under an earlier name, tell them
+   to rename that session in the app to the name `dispatcher status` gives.
    After an update of nouez (not a first install), tell them to run /reload-plugins in this
    session, or start a new one: their other open sessions on the plugin then move to the new nouez
    by themselves, at their next nouez call made while nothing of nouez's runs there. If step 2
