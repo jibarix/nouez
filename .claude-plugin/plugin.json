@@ -1,6 +1,6 @@
 {
   "name": "nouez",
-  "version": "0.45.0",
+  "version": "0.47.0",
   "description": "Read-only second opinions, coding by Codex or Antigravity on request or by OpenCode, Claude Code sessions from the phone, and usage-aware routing.",
   "author": {
     "name": "jibarix"
@@ -8,25 +8,10 @@
   "homepage": "https://github.com/jibarix/nouez",
   "repository": "https://github.com/jibarix/nouez",
   "license": "MIT",
-  "userConfig": {
-    "python": {
-      "type": "string",
-      "title": "Python command",
-      "description": "What starts Python 3.9 or later for nouez: py on Windows (the default), python3 on macOS, or the full path to a Python.",
-      "default": "py"
-    }
-  },
   "mcpServers": {
     "consultants": {
-      "command": "${user_config.python}",
-      "args": [
-        "-I",
-        "${CLAUDE_PLUGIN_ROOT}/launch.py",
-        "${CLAUDE_PLUGIN_DATA}"
-      ],
-      "env": {
-        "NOUEZ_PLUGIN_PYTHON": "${user_config.python}"
-      }
+      "command": "py",
+      "args": ["-3", "-I", "${CLAUDE_PLUGIN_ROOT}/launch.py", "${CLAUDE_PLUGIN_DATA}"]
     }
   }
 }

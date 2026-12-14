@@ -6,12 +6,11 @@ disable-model-invocation: true
 
 # Remove nouez's setup
 
-`NOUEZ` stands for `PY -I "${CLAUDE_PLUGIN_DATA}/app/server.py"`, where `PY` is the plugin's
-Python command, `${user_config.python}` (quoted if it has a space); on Windows, when that is `py`,
-use `py -3`. If `${CLAUDE_PLUGIN_DATA}` wasn't filled in above, the folder is the one under
-`~/.claude/plugins/data/` whose name starts with `nouez-`.
+`NOUEZ` stands for `py -3 -I "${CLAUDE_PLUGIN_DATA}/app/server.py"`. If `${CLAUDE_PLUGIN_DATA}`
+wasn't filled in above, the folder is the one under `~/.claude/plugins/data/` whose name starts
+with `nouez-`.
 
-1. On Windows only (elsewhere there is no dispatcher): run `NOUEZ dispatcher status`. If a phone dispatcher is installed, say that removing it ends the
+1. Run `NOUEZ dispatcher status`. If a phone dispatcher is installed, say that removing it ends the
    chats it has open, then run `NOUEZ dispatcher uninstall --dry-run`, show it, and on a yes run
    `NOUEZ dispatcher uninstall`. The dispatcher's folder and its CLAUDE.md stay.
 2. Run `NOUEZ setup --remove --dry-run` and show the user what it would take out of Claude Code's
@@ -24,6 +23,5 @@ use `py -3`. If `${CLAUDE_PLUGIN_DATA}` wasn't filled in above, the folder is th
 3. Tell the user the last step is theirs to choose: `claude plugin uninstall <the plugin's id>` in
    a terminal (the id is `nouez@` and the marketplace's name, as `claude plugin list` shows it),
    which may also delete the plugin's data folder (the copy nouez ran from). nouez's
-   settings, cache and usage log stay, in `%LOCALAPPDATA%\nouez` on Windows, elsewhere in
-   `$XDG_CACHE_HOME/nouez` or `~/.cache/nouez`; say so. Offer to run the uninstall;
+   settings, cache and usage log stay, in `%LOCALAPPDATA%\nouez`; say so. Offer to run the uninstall;
    run it only on a yes.

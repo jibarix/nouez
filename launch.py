@@ -1,9 +1,6 @@
 """nouez's launcher for the Claude Code plugin: the MCP server the plugin names.
 
-    <the plugin's Python command> -I ${CLAUDE_PLUGIN_ROOT}/launch.py ${CLAUDE_PLUGIN_DATA}
-
-The Python command is the plugin's `python` option: `py` by default (Windows), or `python3` or a
-full path set with /plugin configure. Claude Code also passes it as NOUEZ_PLUGIN_PYTHON.
+    py -3 -I ${CLAUDE_PLUGIN_ROOT}/launch.py ${CLAUDE_PLUGIN_DATA}
 
 The plugin's own folder changes with each version, and Claude Code removes old ones. So this copies
 the plugin's server.py to DATA/app/server.py, one path that stays put (the waiter's allow rules, the
@@ -158,28 +155,6 @@ def install(root, data):
         if have is None or version_of(mine) > have or (inline and version_of(mine) == have and mine != there):
             write_atomic(target, mine)
     return target
-
-
-def server_python():
-    """The Python that runs server.py: this one, except on Windows when the plugin's Python command
-    is the launcher `py` and Claude Code was started in an active virtual environment. `py` then
-    runs that environment's Python, where `py -3`, nouez's command before the option, runs the
-    installed one; that one runs nouez then too, so the paths nouez writes (the waiter's allow
-    rules, the status line) don't name a project's environment. This one if it can't be had."""
-    if os.name != "nt" or sys.prefix == sys.base_prefix:
-        return sys.executable
-    if os.environ.get("NOUEZ_PLUGIN_PYTHON", "").strip().lower() not in ("py", "py.exe"):
-        return sys.executable
-    try:
-        out = subprocess.run(["py", "-3", "-I", "-c", "import sys; print(sys.version_info >= (3, 9)); "
-                              "print(sys.executable)"], stdin=subprocess.DEVNULL, capture_output=True,
-                             text=True, timeout=30).stdout.splitlines()
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
-        out = []
-    if len(out) == 2 and out[0] == "True" and os.path.isfile(out[1]):
-        return out[1]
-    log(f"`py -3` gave no installed Python 3.9 or newer, so nouez runs on {sys.executable}")
-    return sys.executable
 
 
 def dumps(msg):
@@ -457,12 +432,7 @@ class Proxy:
 
 def main(argv):
     if sys.version_info < (3, 9):
-        # An older environment's Python, run by `py`: the launcher itself goes over to the installed one.
-        python = server_python()
-        if python != sys.executable:
-            return subprocess.call([python, "-I", os.path.abspath(__file__)] + list(argv))
-        log(f"nouez needs Python 3.9 or newer; {sys.executable} is {sys.version.split()[0]}. Set the "
-            "plugin's Python command with /plugin configure.")
+        log(f"nouez needs Python 3.9 or newer; `py -3` found {sys.version.split()[0]}.")
         return 1
     if len(argv) != 1:
         log("usage: launch.py <the plugin's data folder>")
@@ -480,8 +450,7 @@ def main(argv):
         if version_of(read_bytes(script)) is None:
             return 1
         log("running the copy already there")
-    python = server_python()
-    return Proxy(script, argv=lambda path: [python, "-I", path]).run()
+    return Proxy(script).run()
 
 
 if __name__ == "__main__":

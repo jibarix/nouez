@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.45.0"
+SERVER_VERSION = "0.47.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -2563,7 +2563,7 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
                               (2, 1, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
                  "draft": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model; it can read the code and run the tests; measured at max, sent at high'),
                            (2, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered; measured at max, sent at high")),
-                 "fact-check": ((3, 3, 'gpt-6.3-astra', 'high', 'a strong model for facts; measured at max, sent at high'),),
+                 "fact-check": ((2, 2, 'gpt-6.3-astra', 'high', 'a strong model for facts; measured at max, sent at high'),),
                  "research": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model, with web search and page reading'),),
                  "plan-critique": ((1, 1, 'gpt-6.3-astra', 'high', 'ask it about premises outright: it pushes back less often; measured at max, sent at high'),),
                  "other": ((1, 0, None, None, "the provider's default model"),),
@@ -4295,8 +4295,7 @@ register_ops("antigravity", rank=1, find=lambda *a, **k: agy_resolve(*a, **k),
                  "draft": ((1, 1, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high"),
                            (2, 2, 'gemini-4-neon', 'high', "Gemini 4 Neon, on Google's Gemini quota; measured at xhigh, sent at high")),
                  "fact-check": ((1, 0, 'gemini-4-neon', 'high', "when it doesn't know, it says so more often than most; measured at xhigh, sent at high"),
-                                (1, 1, 'gemini-4-carbon', 'high', "when it doesn't know, it says so more often than most"),
-                                (2, 2, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high")),
+                                (1, 1, 'gemini-4-carbon', 'high', "when it doesn't know, it says so more often than most")),
                  "research": ((1, 1, 'gemini-4-carbon', 'high', 'in the same research group as Neon'),
                               (1, 2, 'gemini-4-neon', 'xhigh', "Gemini 4 Neon at its top level; it can't open a page"),
                               (2, 3, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's")),
@@ -4346,7 +4345,7 @@ register_ops("antigravity", rank=1, find=lambda *a, **k: agy_resolve(*a, **k),
                                         + (", and is refused for a blind second opinion on a review that named a revision" if blind else "")
                                         + ". Default true."),
              model_example="Antigravity, e.g. gemini-4-neon", effort_name="model level (Antigravity)",
-             review_help="Reviews, re-checks, bug hunts, plan critiques and any message with revision=true never run on a Claude model: an Antigravity consultant on one is moved to nouez's pick of another family's model, or refused when a Claude model is passed or there is no pick.",
+             review_help="Reviews, re-checks, bug hunts, plan critiques, fact checks and any message with revision=true never run on a Claude model: an Antigravity consultant on one is moved to nouez's pick of another family's model, or refused when a Claude model is passed or there is no pick.",
              stop_help="Antigravity: end a turn still running and mark it stopped, keeping its conversation in agy.",
              usage_after="Antigravity's quota groups", usage_change="the quota failures it reads from Antigravity's turns",
              start_effort_note="effort applies to a new Antigravity consultant only. ",
@@ -11159,7 +11158,8 @@ CONSULT_NOTES = {
     "draft": "consultants doing a draft can't write files: ask for the change as a unified diff in its "
              "reply, naming the files. "
              "Check it, apply it with git apply, run the tests, and have the change reviewed as usual.",
-    "fact-check": "Ask for its sources, and check the ones you will rely on.",
+    "fact-check": "Give it where the evidence is (files, pages, the raw figures), not only your reading of it, and "
+                  "ask it to work the answer out itself. Ask for its sources, and check the ones you will rely on.",
     "write-code": "Give it the structure you wrote: the file, the names, one line per function or test. Wait for "
                   "its reply, then run the tests and review the changes as your own.",
 }
@@ -11202,7 +11202,7 @@ SECOND_OPINION = ("When you and the consultant disagree on a finding, ask the ot
 EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # The kinds that check Claude's own work: never a Claude model, which shares the author's blind spots,
 # even through the default model or a quota that is tight.
-INDEPENDENT_KINDS = ("review", "re-check", "bug-hunt", "plan-critique")
+INDEPENDENT_KINDS = ("review", "re-check", "bug-hunt", "plan-critique", "fact-check")
 
 
 def window_level(used, resets_at, length, now, sampled=None):
@@ -15720,7 +15720,12 @@ def instructions_head():
 # implementations would differ, not by the files touched; a goal with constraints ("make the
 # change") still leaves it. The review, critique and bug hunt each say why, so Claude can judge a case
 # near the line (owner, 2026-12-08); the hand-out gives none, since "another model checks your search"
-# would contradict "instead of searching the web yourself".
+# would contradict "instead of searching the web yourself". The fact-check is named by the kind of
+# conclusion and held to work the user will cite, publish or act on: in a long research session nothing
+# else fired, while Claude reported figures and an absence it later retracted itself (owner, 2026-12-14:
+# "provide the idea", but not "always calling other models just because"). Put as "consider", it never
+# fired in the eval; put this way, it fired on research, figures and subagent findings, never on the
+# ordinary work (tests/consult_eval.py's factcheck and negative cases).
 AUTO_CONSULT = (
     "Unless the user's own instructions say otherwise, also consult unasked:\n"
     "- before a commit whose diff changes behavior, even by one line, or is risky: a review of exactly "
@@ -15733,8 +15738,13 @@ AUTO_CONSULT = (
     "request spells the change out;\n"
     "- when a failure's cause isn't obvious after a first look: a bug hunt, since another reader may "
     "see a cause your first guess hides;\n"
-    "- for research across sources (instead of searching the web yourself), an audit spanning many "
-    "files, or a consequential claim still uncertain: hand it out, for a short answer.\n"
+    "- for research across sources (instead of searching the web yourself) or an audit spanning many "
+    "files: hand it out, for a short answer;\n"
+    "- before you report research findings (yours or a subagent's), a figure worked out from data, a claim "
+    "that sources lack evidence, or another consequential claim still uncertain, when the user will cite, "
+    "publish or act on it: a fact-check of the main claims against the original evidence, then report after "
+    "its verdict, since another model can catch a confident misreading you would repeat. Not for progress "
+    "updates, routine code or repo questions, or one-file lookups.\n"
     "Not for changes that leave behavior alone, whatever their size, or single lookups. Work that "
     "needs the verdict waits for it; other work goes on. Skip one, saying so, when ConsultantBudget "
     "says none has room.\n"
@@ -19055,40 +19065,6 @@ def plugin_enabled(folder=None):
     return False
 
 
-PLUGIN_PYTHON = ("python", "py")  # the plugin's option for its Python command, and its default (.claude-plugin/plugin.json)
-
-
-def plugin_python_report(settings):
-    """doctor's lines on the Python command that starts each nouez plugin turned on in `settings`
-    (Claude Code's user settings, read): the plugin's `python` option there, or its default. Read
-    from Claude Code's settings rather than this copy's marker, so they come also when the plugin's
-    server never started (no `py` on macOS) and doctor runs from the plugin's own folder. Claude
-    Code runs an empty value as it is, so that one is found nowhere. [(ok, text)]."""
-    on, configs = settings.get("enabledPlugins"), settings.get("pluginConfigs")
-    key, default = PLUGIN_PYTHON
-    lines = []
-    for pid, enabled in (on.items() if isinstance(on, dict) else ()):
-        if enabled is not True or not re.fullmatch(r"nouez@[A-Za-z0-9._-]+", pid):
-            continue
-        entry = configs.get(pid) if isinstance(configs, dict) else None
-        options = entry.get("options") if isinstance(entry, dict) else None
-        command = options.get(key, default) if isinstance(options, dict) else default
-        if not isinstance(command, str):
-            command = ""
-        if rooted(command):
-            found = command if os.path.isfile(command) else None
-        else:
-            found = which(command) if command.strip() else None
-        if found:
-            lines.append((True, f"the {pid} plugin starts nouez with `{command}` ({found})"))
-        else:
-            lines.append((False, f"the {pid} plugin starts nouez with `{command}`, which isn't found here, so "
-                                 "Claude Code can't start nouez and its tools don't appear. Set the plugin's "
-                                 "Python command to one that runs Python 3.9 or later (python3 on macOS, or a "
-                                 f"full path): `/plugin configure {pid}` in Claude Code, then /reload-plugins."))
-    return lines
-
-
 def clone_registration():
     """The `consultants` entry Claude Code runs for every project (a clone of nouez), {} when there is
     none, or None if its settings can't be read. An entry whose script can't be told, or whose server.py
@@ -21202,8 +21178,6 @@ def run_doctor():
         else:
             say(True, f"{settings} allows the waiter command without asking")
     if isinstance(data, dict):
-        for ok, text in plugin_python_report(data):
-            say(ok, text)
         for ok, text in usage_setup_report():
             say(ok, text)
         paths = script_paths_report(data)

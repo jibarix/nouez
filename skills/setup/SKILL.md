@@ -7,21 +7,9 @@ disable-model-invocation: true
 # Set up nouez
 
 nouez runs from `${CLAUDE_PLUGIN_DATA}/app/server.py`, a copy the plugin keeps in one place across
-updates. Below, `NOUEZ` stands for `PY -I "${CLAUDE_PLUGIN_DATA}/app/server.py"`, where `PY` is
-the plugin's Python command, `${user_config.python}` (quoted if it has a space). On Windows, when
-that is `py`, use `py -3`: in a virtual environment `py` alone runs the environment's Python. If
+updates. Below, `NOUEZ` stands for `py -3 -I "${CLAUDE_PLUGIN_DATA}/app/server.py"`. If
 `${CLAUDE_PLUGIN_DATA}` wasn't filled in above, the folder is the one under
 `~/.claude/plugins/data/` whose name starts with `nouez-`.
-
-If that folder has no `app/server.py`, nouez's server hasn't started in Claude Code yet. Run
-`PY -I "${CLAUDE_PLUGIN_ROOT}/server.py" doctor` (with `python3` for `PY` if `PY` isn't found),
-pass on its line about the plugin's Python
-command, and stop: setup goes on once the user has set it with `/plugin configure` and run
-/reload-plugins.
-
-On a system other than Windows there is no phone dispatcher: leave out every `dispatcher` command,
-the Setup, Projects folder and Computer name questions, step 5 and the phone parts of step 6, and
-say so in one line.
 
 The user should have to type nothing in a terminal, and answer setup's choices in one box, plus the computer's name in a second one with the phone (a box holds four questions at most).
 
