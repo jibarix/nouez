@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.44.1"
+SERVER_VERSION = "0.45.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -19055,6 +19055,40 @@ def plugin_enabled(folder=None):
     return False
 
 
+PLUGIN_PYTHON = ("python", "py")  # the plugin's option for its Python command, and its default (.claude-plugin/plugin.json)
+
+
+def plugin_python_report(settings):
+    """doctor's lines on the Python command that starts each nouez plugin turned on in `settings`
+    (Claude Code's user settings, read): the plugin's `python` option there, or its default. Read
+    from Claude Code's settings rather than this copy's marker, so they come also when the plugin's
+    server never started (no `py` on macOS) and doctor runs from the plugin's own folder. Claude
+    Code runs an empty value as it is, so that one is found nowhere. [(ok, text)]."""
+    on, configs = settings.get("enabledPlugins"), settings.get("pluginConfigs")
+    key, default = PLUGIN_PYTHON
+    lines = []
+    for pid, enabled in (on.items() if isinstance(on, dict) else ()):
+        if enabled is not True or not re.fullmatch(r"nouez@[A-Za-z0-9._-]+", pid):
+            continue
+        entry = configs.get(pid) if isinstance(configs, dict) else None
+        options = entry.get("options") if isinstance(entry, dict) else None
+        command = options.get(key, default) if isinstance(options, dict) else default
+        if not isinstance(command, str):
+            command = ""
+        if rooted(command):
+            found = command if os.path.isfile(command) else None
+        else:
+            found = which(command) if command.strip() else None
+        if found:
+            lines.append((True, f"the {pid} plugin starts nouez with `{command}` ({found})"))
+        else:
+            lines.append((False, f"the {pid} plugin starts nouez with `{command}`, which isn't found here, so "
+                                 "Claude Code can't start nouez and its tools don't appear. Set the plugin's "
+                                 "Python command to one that runs Python 3.9 or later (python3 on macOS, or a "
+                                 f"full path): `/plugin configure {pid}` in Claude Code, then /reload-plugins."))
+    return lines
+
+
 def clone_registration():
     """The `consultants` entry Claude Code runs for every project (a clone of nouez), {} when there is
     none, or None if its settings can't be read. An entry whose script can't be told, or whose server.py
@@ -21168,6 +21202,8 @@ def run_doctor():
         else:
             say(True, f"{settings} allows the waiter command without asking")
     if isinstance(data, dict):
+        for ok, text in plugin_python_report(data):
+            say(ok, text)
         for ok, text in usage_setup_report():
             say(ok, text)
         paths = script_paths_report(data)

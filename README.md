@@ -9,7 +9,7 @@ A Claude Code plugin for Windows. It lets you:
 
 ## Requirements
 
-- Windows, with [Python](https://www.python.org/downloads/windows/) 3.9 or later from python.org. `py -3 --version` should work in a terminal.
+- Windows, with [Python](https://www.python.org/downloads/windows/) 3.9 or later from python.org. `py -3 --version` should work in a terminal. nouez is built and tested on Windows; on macOS, see [On a Mac](#on-a-mac).
 - [Git](https://git-scm.com/downloads/win), which Claude Code uses to download the plugin.
 - [Claude Code](https://code.claude.com/docs/en/quickstart) 2.1.296 or later, signed in with a claude.ai account. Older versions cut nouez's instructions to Claude short ([the limit](https://code.claude.com/docs/en/mcp#for-mcp-server-authors) was 2,048 characters before 2.1.296, and nouez's run to 2,239 with all three CLIs installed). Check with `claude --version`. For a native install, run `claude update`; for a WinGet install, `winget upgrade Anthropic.ClaudeCode`.
 - For the phone: the Claude app on the same account, and a plan with [Remote Control](https://code.claude.com/docs/en/remote-control#requirements) (on Team and Enterprise plans, an Owner turns it on). The computer must be on, awake and signed in to Windows.
@@ -30,6 +30,10 @@ A Claude Code plugin for Windows. It lets you:
 4. In the Claude app, open the session on `dispatcher` (or the name you gave this computer, such as `dispatcher work`) and ask "Which sessions are open?"
 
 To remove nouez, run `/nouez:uninstall`, then uninstall it in `/plugin`.
+
+### On a Mac
+
+macOS has no `py`, so the plugin's tools don't appear until you set its Python command. After installing, type `/plugin configure nouez@nouez`, set **Python command** to `python3` (3.9 or later; `python3 --version` shows it) or a full path to a Python, then type `/reload-plugins`. Tested on one Mac (macOS 15.5, Python 3.11, Codex 0.177.4): a Codex consultation and Codex's usage work; Antigravity and OpenCode haven't been tried on a Mac. Opening and showing session windows, the status screen and the phone dispatcher are Windows-only, and `/nouez:setup` leaves them out. Mac support is new: report what fails in an issue.
 
 ## From your phone
 
@@ -85,7 +89,7 @@ $data = $raw | ConvertFrom-Json   # your own status line starts from here
 
 nouez ships the list it picks models from. In 0.43.0 the first Codex pick for reviews and writing is GPT-6.3 Astra at high effort. It needs [Codex 0.177.0 or later](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json#L4-L79). Ask Claude to check the budget to see which model nouez would pick for your task.
 
-To also see live scores from [Artificial Analysis](https://artificialanalysis.ai), set `ARTIFICIAL_ANALYSIS_API_KEY` (a free key) as a Windows user environment variable.
+To also see live scores from [Artificial Analysis](https://artificialanalysis.ai), set `ARTIFICIAL_ANALYSIS_API_KEY` (a free key) as a user environment variable (on Windows; on a Mac, in the environment Claude Code starts with).
 
 ### Updates
 
@@ -123,7 +127,7 @@ Add the rules `allow-rule` prints to `permissions.allow` in `~/.claude/settings.
 | `ListConsultants` | List consultants |
 | `StopConsultant` | Stop one |
 | `ConsultantBudget` | Show usage and suggest a consultant |
-| `OpenClaudeSession` | Open a Claude Code session on the computer |
+| `OpenClaudeSession` | Open a Claude Code session on the computer (Windows) |
 | `ListClaudeSessions` | List running sessions |
 | `CloseClaudeSession` | Close one |
 | `ShowClaudeWindow` | Show or hide one's window (Windows) |
@@ -131,11 +135,11 @@ Add the rules `allow-rule` prints to `permissions.allow` in `~/.claude/settings.
 | `TrustProject` | Record your trust in a project folder |
 | `NouezStatus` | Short status of everything |
 | `ComputerStatus` | The computer's CPU, memory, GPU and battery now (Windows) |
-| `OpenStatusScreen` | Open the status screen on the computer |
-| `CloseStatusScreen` | Close it (dispatcher only) |
+| `OpenStatusScreen` | Open the status screen on the computer (Windows) |
+| `CloseStatusScreen` | Close it (dispatcher only, Windows) |
 | `NouezSettings` | Show or change nouez's settings |
 | `RestoreClaudeConfig` | Find trust and MCP servers lost from Claude Code's settings, and bring back trust. MCP servers come back only at the computer |
-| `PhoneSetup` | Set up the phone (dispatcher only) |
+| `PhoneSetup` | Set up the phone (dispatcher only, Windows) |
 
 ## Security
 
@@ -168,7 +172,7 @@ The tools you installed send the rest:
 
 ### What it keeps
 
-In `%LOCALAPPDATA%\nouez`. Setup backs up the `settings.json` files it edits beside the originals. Copies of `~/.claude.json` are kept in `%LOCALAPPDATA%\nouez\claude-json-backups`.
+In `%LOCALAPPDATA%\nouez` (on a Mac, `~/.cache/nouez`). Setup backs up the `settings.json` files it edits beside the originals. Copies of `~/.claude.json` are kept in `%LOCALAPPDATA%\nouez\claude-json-backups`.
 
 | What | Kept |
 |---|---|
