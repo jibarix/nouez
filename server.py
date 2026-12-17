@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.47.0"
+SERVER_VERSION = "0.47.1"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -16120,7 +16120,7 @@ def phone_setup(args, cancel=None, progress=None):
     if not in_dispatcher():
         raise BridgeError("PhoneSetup is the phone dispatcher's: open a chat with the dispatcher in the Claude app. "
                           "Here, NouezSettings shows nouez's settings.")
-    if flag(args, "done"):
+    if flag(args, "done"):  # what a dispatcher CLAUDE.md from 0.29.0 to 0.47.0 still asks for
         update_settings(lambda s: s.__setitem__("setup_done", True))
         hold_for_answer("home", os.path.expanduser("~"), False)  # the setup's warning is answered
         return ("The phone setup is marked done, so the dispatcher stops offering it. \"Set up this phone\" goes "
@@ -16163,8 +16163,16 @@ def phone_setup(args, cancel=None, progress=None):
         "   They are set from a project's session or at the computer: NouezSettings there, or "
         "`server.py settings set NAME on|off`.",
         "",
-        "When the user has been through these, call PhoneSetup with done=true.",
     ]
+    # Shown once is done: a chat that ends partway (the user walks away) must not bring the offer
+    # back in every new dispatcher chat. "Set up this phone" still goes through it again.
+    try:
+        if value.get("setup_done") is not True:
+            update_settings(lambda s: s.__setitem__("setup_done", True))
+        lines.append("The setup is marked done, so the dispatcher stops offering it; \"set up this phone\" goes "
+                     "through it again at any time.")
+    except BridgeError as e:
+        lines.append(f"The setup couldn't be marked done, so the dispatcher will offer it again: {e}")
     return "\n".join(lines)
 
 
@@ -17176,14 +17184,9 @@ def tool_schemas():
             "The phone setup, step by step: which folders hold the user's projects (with the ones that look like "
             "they do), the home folder's warning, what nouez changes in Claude Code, and the switches. Call it when "
             "the user agrees to set up the phone or says \"set up this phone\", and go through its steps with them "
-            "one at a time; with done=true once they have, so the dispatcher stops offering it."
+            "one at a time. Showing it marks the setup done, so the dispatcher stops offering it."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "done": {"type": "boolean", "description": "true once the user has been through the steps. Default false."},
-            },
-        },
+        "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
     {
@@ -17639,7 +17642,7 @@ project's own session.
 - **Phone setup:** when nouez's instructions say it isn't done, offer it in your first reply. When
   the user agrees, or says "set up this phone", call `PhoneSetup` and go through its steps one at a
   time. Add only the projects folders the user picks, and show the home folder's warning before
-  adding it. Then call `PhoneSetup` with `done: true`.
+  adding it.
 - **Settings:** `NouezSettings` shows nouez's settings. A switch is set from a project's
   session or at the computer: give the user the command nouez names.
 - **What did I lose?** After a Claude Code update or a reset, `RestoreClaudeConfig` lists the trust
@@ -19506,6 +19509,7 @@ DISPATCHER_MD_EARLIER = {
     "9cdbe5eb8809d364bcb6534db56fcce8f06ade847e395c4563760ae53e77f8bc": "0.36.0",  # to 0.37.4
     "d214059c86f43de36ca9416a4820462f21f3a083c404d64c1077d64423095741": "0.37.5",  # to 0.37.6
     "038a308161bd37861439f17446d852bb54f009e7b3d13e874a63163d6b28036b": "0.38.0",  # to 0.39.0
+    "023b310d65e5f892425877e868a877c3263f2d4851e885992a3d9fd600a4e419": "0.40.0",  # to 0.47.0
 }
 DISPATCHER_MD_PROJECTS = "only directly inside `"  # what came before the projects folder in 0.23.0 and 0.24.0
 
