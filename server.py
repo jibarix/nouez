@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.47.1"
+SERVER_VERSION = "0.48.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -117,9 +117,9 @@ _client_info = {}  # the clientInfo initialize gave: {"name": "claude-code", "ve
 _request = threading.local()  # .client: the clientInfo the request being handled carries in _meta
 _client_roots = None  # Claude Code's workspace folders (roots/list), or None until fetched
 _initialized = threading.Event()  # set by a legacy initialize: before it, only 2026-07-28 requests run
-_trust_reports = {}  # trust folder (_trust_norm) -> (checkout, folder, fingerprint) of the report this server last gave
+_trust_reports = {}  # trust folder (_trust_norm) -> (checkout, folder, fingerprint, whether it asks for trust) of the report this server last gave
 AWAIT_SECONDS = 900  # how long a report or warning that waits for the user's answer keeps the session on this server
-_awaiting = {}  # ("report", trust folder) or ("home", home folder), both _trust_norm -> (monotonic deadline, folder)
+_awaiting = {}  # ("report" or "imports", trust folder) or ("home", home folder), each _trust_norm -> (monotonic deadline, folder)
 _awaiting_guard = threading.Lock()
 _on_reply = threading.local()  # .pending: what a tool call keeps only once its response is sent
 _client_requests = {}  # id of a request we sent to Claude Code -> [Event, response]
@@ -7448,15 +7448,60 @@ def state_unreadable():
     return os.path.exists(state) and trusted_folders(state) is None
 
 
+def state_entries():
+    """The projects table of Claude Code's state file ({} when it has none), or None if it can't be read."""
+    try:
+        with open(claude_state_file(), encoding="utf-8") as f:
+            projects = json.load(f).get("projects") or {}
+        return projects if isinstance(projects, dict) else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
 def recorded_trust(name):
     """The trust the entry spelled exactly `name` records (False if there is none), or None if the
     state file can't be read: for checking the one entry nouez wrote, not any other spelling."""
-    try:
-        with open(claude_state_file(), encoding="utf-8") as f:
-            entry = (json.load(f).get("projects") or {}).get(name)
-        return isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
-    except (OSError, ValueError, AttributeError, TypeError):
-        return None
+    entries = state_entries()
+    return None if entries is None else _entry_on(entries.get(name), "hasTrustDialogAccepted")
+
+
+def _entry_on(entry, *fields):
+    return isinstance(entry, dict) and all(entry.get(f) is True for f in fields)
+
+
+def entry_name(key):
+    """The name of Claude Code's state file entry for a session whose trust folder is `key`. Claude Code
+    2.1.357 reads only the entry spelled exactly so, letter case and drive letter included."""
+    return key.replace("\\", "/") if os.name == "nt" else key
+
+
+def launch_spelling(cwd):
+    """`cwd` spelled so that a session started there finds the trust the user gave the folder: Claude
+    Code looks its state file's entries up by exact spelling. The first of: the spelling on disk, when
+    trust is kept under it; the entry that has trust; outside git, that of the nearest folder above
+    with trust; the folder's only entry; the spelling on disk."""
+    entries = state_entries() if os.name == "nt" else None
+    if entries is None:
+        return cwd
+    on_disk = _exact_spelling(os.path.realpath(cwd))
+    if os.path.normcase(on_disk) == os.path.normcase(cwd):  # not through a link or a mapped drive
+        cwd = on_disk
+    key, in_git = trust_key(cwd)
+    if key is None or not is_under(cwd, key):  # a linked worktree: git's files spell its main checkout
+        return cwd
+    own = []
+    for folder in [key] if in_git else ancestors(key):
+        names = [n for n in entries if "\\" not in n and _trust_norm(n) == _trust_norm(folder) and _same_entry(n, folder)]
+        own = own if folder != key else names
+        trusted = [n for n in names if _entry_on(entries[n], "hasTrustDialogAccepted")]
+        if trusted:
+            name = entry_name(folder) if entry_name(folder) in trusted else trusted[0]
+            break
+    else:
+        if len(own) != 1:
+            return cwd
+        folder, name = key, own[0]
+    return os.path.normpath(name) + cwd[len(folder):]
 
 
 def _same_entry(name, key):
@@ -7468,7 +7513,7 @@ def _same_entry(name, key):
         return False
 
 
-def trust_folder(path, expect=None, check=None):
+def trust_folder(path, expect=None, check=None, former=None):
     """Record the user's trust in `path` as Claude Code's trust dialog does:
     projects["<folder>"].hasTrustDialogAccepted = true in its state file, where the folder is the
     repository root in git (a linked worktree's main checkout). Before each change the file is copied
@@ -7476,6 +7521,7 @@ def trust_folder(path, expect=None, check=None):
     replaced, and read back after. Returns (folder, backup or None); None if it was already trusted.
     With `expect`, the folder the user was asked about, nothing is written if that isn't still it.
     `check()` runs right before each replacement of the file and raises to stop it (change_claude_state).
+    `former`: the outside imports are approved in the same write (_record_trust).
     With no_trust_write on, never."""
     if trust_write_off():
         raise BridgeError(trust_write_off_text())
@@ -7491,14 +7537,28 @@ def trust_folder(path, expect=None, check=None):
     if norm_key == home or os.path.dirname(norm_key) == norm_key or norm_key == _trust_norm(claude_config_dir()):
         raise BridgeError(f"Not trusting {key}: Claude Code doesn't record trust for the home folder, a "
                           "drive's root or its own folder, so choose a project folder.")
-    return _record_trust(key, True, check)
+    return _record_trust(key, True, check, former)
 
 
-def _record_trust(key, value, check=None):
+IMPORT_FIELDS = ("hasClaudeMdExternalIncludesApproved", "hasClaudeMdExternalIncludesWarningShown")
+_ABSENT = object()
+
+
+def imports_answered(key):
+    """Whether Claude Code has its answer, yes or no, to "Allow external CLAUDE.md file imports?" for
+    sessions whose trust folder is `key`: it asks once per project. None if its state file can't be read."""
+    entries = state_entries()
+    return None if entries is None else any(_entry_on(entries.get(entry_name(key)), f) for f in IMPORT_FIELDS)
+
+
+def _record_trust(key, value, check=None, former=None):
     """Set hasTrustDialogAccepted for `key` to `value` in Claude Code's state file, as trust_folder
     describes; False takes back a record nouez has just made, `key` then being the entry's name as
     trust_folder returned it. Returns (name, backup): backup is None unless this call's write is the
-    one in effect, so a record another session made meanwhile is never taken for nouez's."""
+    one in effect, so a record another session made meanwhile is never taken for nouez's.
+    With `former`, a dict, the user's yes to the project's outside imports is recorded in the same
+    write, as Claude Code's own question would (IMPORT_FIELDS), and `former` gets what each field the
+    write changed held before, for take_back; `value` None then leaves trust as it is."""
     norm_key = _trust_norm(key)
     state = claude_state_file()
 
@@ -7510,37 +7570,90 @@ def _record_trust(key, value, check=None):
             raise BridgeError(f"{state} isn't laid out as expected (no projects table). Nothing was changed.")
 
         def on(p):
-            return isinstance(projects.get(p), dict) and projects[p].get("hasTrustDialogAccepted") is True
-        if value:
+            return _entry_on(projects.get(p), "hasTrustDialogAccepted")
+        if value is None:
+            name = entry_name(key)
+        elif value:
             spellings = [p for p in projects if _trust_norm(p) == norm_key and _same_entry(p, key)]
-            if any(on(p) for p in spellings):
+            if any(on(p) for p in spellings) and former is None:
                 return next(p for p in spellings if on(p)), False
-            if len(spellings) > 1:
+            if len(spellings) > 1 and not any(on(p) for p in spellings):
                 raise BridgeError(f"{state} has {len(spellings)} entries for {key}, spelled differently, and nouez can't "
                                   "tell which one Claude Code reads. Nothing was changed; the user can answer Claude "
                                   "Code's trust question on the computer.")
-            name = spellings[0] if spellings else (key.replace("\\", "/") if os.name == "nt" else key)
+            name = next((p for p in spellings if on(p)), spellings[0] if spellings else entry_name(key))
         else:
             name = key  # only the entry nouez wrote
             if not on(name):
                 return name, False
         if name in projects and not isinstance(projects[name], dict):
             raise BridgeError(f"{state} has an unexpected entry for {name}. Nothing was changed.")
-        projects.setdefault(name, {})["hasTrustDialogAccepted"] = value
+        entry, fields = projects.get(name, {}), {} if value is None else {"hasTrustDialogAccepted": value}
+        if former is not None:
+            if entry.get(IMPORT_FIELDS[1]) is True and entry.get(IMPORT_FIELDS[0]) is not True:
+                raise BridgeError(f"The user has answered No to Claude Code's question about {key}'s outside imports "
+                                  "since the report, so nouez leaves that. Nothing was changed; repeat the original "
+                                  "OpenClaudeSession call.")
+            fields.update(dict.fromkeys(IMPORT_FIELDS, True))
+            fields = {f: v for f, v in fields.items() if entry.get(f) is not v}
+            if not fields:
+                return name, False
+            former.clear()
+            former.update({f: entry.get(f, _ABSENT) for f in fields})
+        projects.setdefault(name, {}).update(fields)
         return name, True
 
     def written(name, backup):
-        now = recorded_trust(name)
+        if former is None:
+            now = recorded_trust(name)
+        else:
+            entries = state_entries()
+            now = None if entries is None else _entry_on(entries.get(name), *former)
         if now is None:
-            raise StateUnchecked(f"nouez wrote {state} but couldn't read it back to check that the trust for {key} "
-                                 f"is {'recorded' if value else 'taken back'}. Its version before the change is "
+            raise StateUnchecked(f"nouez wrote {state} but couldn't read it back to check that the {what} for {key} "
+                                 f"is {'taken back' if value is False else 'recorded'}. Its version before the change is "
                                  f"backed up in {backup}.", name)
-        return now == value
+        return now == (value is not False)
 
+    what = answer_words(value is not None, former is not None)
     return change_claude_state(change, written, lambda backup: (
-        f"Couldn't {'record' if value else 'take back'} the trust for {key}: {state} kept changing (other Claude Code "
+        f"Couldn't {'take back' if value is False else 'record'} the {what} for {key}: {state} kept changing (other Claude Code "
         f"sessions write it). Its last version before nouez's change is backed up in "
-        f"{backup or trust_backup_dir()}. Try again, or answer the trust question on the computer."), check)
+        f"{backup or trust_backup_dir()}. Try again, or answer the question on the computer."), check)
+
+
+def answer_words(trust, imports):
+    """What a TrustProject call records, for messages."""
+    return " and ".join(["trust"] * bool(trust) + ["approval of its outside imports"] * bool(imports))
+
+
+def take_back(name, former):
+    """Undo a _record_trust write that approved outside imports: in the entry `name`, each field it
+    changed (`former`) gets back what it held, or goes, unless something changed it since. A field set
+    to false instead could read as the user's No, after which Claude Code never asks again. The two
+    fields of an answer go together: a No given since keeps both."""
+    def still_there(entry):
+        yes = all(_entry_on(entry, f) for f in IMPORT_FIELDS)
+        return [f for f in former if (yes if f in IMPORT_FIELDS else _entry_on(entry, f))]
+
+    def change(data):
+        entry = (data.get("projects") or {}).get(name)
+        mine = still_there(entry)
+        for f in mine:
+            if former[f] is _ABSENT:
+                del entry[f]
+            else:
+                entry[f] = former[f]
+        return name, bool(mine)
+
+    def written(name, backup):
+        entries = state_entries()
+        if entries is None:
+            raise StateUnchecked(f"nouez couldn't read {claude_state_file()} back. Its version before the change is "
+                                 f"backed up in {backup}.", name)
+        return not still_there(entries.get(name))
+    return change_claude_state(change, written, lambda backup: (
+        f"{claude_state_file()} kept changing (other Claude Code sessions write it)."))
 
 
 class StateUnchecked(BridgeError):
@@ -8238,6 +8351,159 @@ def config_review_quiet(folders):
             fingerprint, complete, quiet and complete)
 
 
+# --- files a project's instructions import from outside it ------------------------
+# Claude Code asks "Allow external CLAUDE.md file imports?" once per project, on the computer, before
+# it loads them, so a session opened from the phone would wait there. nouez finds them itself:
+# Claude Code offers no list. What follows was observed on Claude Code 2.1.357 (Windows) and in
+# https://code.claude.com/docs/en/memory. When in doubt a file counts: a missed one leaves the user
+# with a session that waits at the computer.
+
+IMPORT_HOPS = 4  # how deep Claude Code follows imports from an instruction file
+IMPORT_TOKEN = re.compile(r"(?:^|(?<=[\s*_\[~]))@((?:[^\s\\]|\\ )+)", re.M)
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:[^\n]|\n(?!\s*(?:\n|[-*+#>|]|\d+[.)])))+?(?<!`)\1(?!`)")
+IMPORTS_LAST = ", then the files from outside the folder its instructions import, which Claude Code would ask about next"
+
+
+def to_network(path, hops=8):
+    """Whether `path`, or a link on it, leads to another computer (\\\\host\\share). Only the links
+    themselves are read: looking the target up would already contact that computer."""
+    path = os.path.normpath(re.sub(r"^\\\\\?\\(?=[A-Za-z]:)", "", path))
+    drive, rest = os.path.splitdrive(path)
+    if len(drive) > 2 or path.startswith("\\\\") or not hops:
+        return True
+    parts, at = rest.strip(os.sep).split(os.sep), drive + os.sep
+    for i, part in enumerate(parts):
+        at = os.path.join(at, part)
+        if is_link(at):
+            try:
+                target = os.readlink(at)
+            except OSError:
+                return True
+            return to_network(os.path.join(os.path.dirname(at), target, *parts[i + 1:]), hops - 1)
+    return False
+
+
+def import_paths(text, folder):
+    """The files an instruction file's `text`, kept in `folder`, imports with @path: not in HTML
+    comments, code blocks or code spans, nor PDFs."""
+    kept, fence, code, blank, listed = [], None, False, True, False
+    for line in re.sub(r"<!--.*?-->", "", text, flags=re.S).splitlines():
+        m = re.match(r"[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = None
+            continue
+        if m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+            continue
+        indented = re.match(r" {4}| {0,3}\t", line)
+        if line.strip():
+            if not indented:
+                listed = bool(re.match(r" {0,3}(?:[-*+]|\d+[.)])[ \t]", line)) or listed and (not blank or line[0] == " ")
+            code = bool(indented) and not listed and (blank or code)
+            blank = False
+        else:
+            blank = True
+        kept.append("" if code else line)
+    found = []
+    for token in IMPORT_TOKEN.findall(CODE_SPAN.sub(" ", "\n".join(kept))):
+        token = token.replace("\\ ", " ")
+        bare = token.split("#", 1)[0]
+        for path in dict.fromkeys((token, bare, bare.split("]", 1)[0].rstrip("*_~.,;:!?)|'\""))):
+            if not path or path.lower().endswith(".pdf") or path.startswith("//"):
+                continue
+            path = os.path.normpath(os.path.join(folder, os.path.expanduser(path)))
+            if not to_network(path) and os.path.isfile(path):
+                found.append(path)
+                break
+    return found
+
+
+def excluded_instructions(cwd):
+    """A test for the paths the user's or project's claudeMdExcludes leave out of a session in `cwd`.
+    A pattern with more than *, ** and ? in it is passed over, so its files still count."""
+    patterns = []
+    for path in (os.path.join(claude_config_dir(), "settings.json"),
+                 *(os.path.join(cwd, ".claude", n) for n in ("settings.json", "settings.local.json"))):
+        data = None if to_network(path) else read_config_file(path)[1]
+        globs = (data or {}).get("claudeMdExcludes")
+        for glob_text in globs if isinstance(globs, list) else []:
+            if isinstance(glob_text, str) and not re.search(r"[\[\]{}()!\\]", glob_text):
+                patterns.append(re.compile("".join(
+                    {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}.get(p) or re.escape(p)
+                    for p in re.split(r"(\*\*/|\*\*|\*|\?)", glob_text)), re.S))
+    return lambda path: any(p.fullmatch(entry_name(path)) for p in patterns)
+
+
+def instruction_files(cwd):
+    """The project instruction files Claude Code loads when a session starts in `cwd`: those of each
+    folder from the top down to cwd, each with whether it is a rule file reached through a link.
+    The user's own aren't among them: their imports are never asked about."""
+    own = (claude_config_dir(), os.path.join(os.path.expanduser("~"), ".claude"))
+    found = []
+    for folder in list(ancestors(cwd))[-2::-1]:  # not the drive's root
+        found += [(os.path.join(folder, n), False)
+                  for n in ("CLAUDE.md", os.path.join(".claude", "CLAUDE.md"), "CLAUDE.local.md")]
+        rules, walked, true = [os.path.join(folder, ".claude", "rules")], set(), os.path.realpath(folder)
+        while rules:
+            path = rules.pop()
+            if to_network(path):  # before anything looks through the link
+                continue
+            real = os.path.realpath(path)
+            if path.lower().endswith(".md") and os.path.isfile(real):
+                unlinked = os.path.join(true, os.path.relpath(path, folder))
+                found.append((path, os.path.normcase(real) != os.path.normcase(unlinked)))
+            elif os.path.isdir(real) and real not in walked:  # else a link back up
+                walked.add(real)
+                try:
+                    rules += [os.path.join(path, n) for n in sorted(os.listdir(path), reverse=True)]
+                except OSError:  # Claude Code can't list it either
+                    pass
+    return [(f, linked) for f, linked in found if not any(is_under(f, o) for o in own)]
+
+
+def outside_imports(cwd):
+    """The files outside `cwd` (not outside its repository: Claude Code goes by the folder the session
+    starts in) that its instructions import, directly or through one another, or that its rules
+    folders link to, by their real paths. Their contents are read only to follow the imports."""
+    home, seen, outside, excluded = os.path.realpath(cwd), set(), [], excluded_instructions(cwd)
+
+    def visit(path, hops, imported):
+        if excluded(path) or to_network(path):
+            return
+        real = os.path.realpath(path)
+        if real in seen or excluded(real) or not os.path.isfile(real):
+            return
+        seen.add(real)
+        try:
+            raw = read_regular_file(real) or b""
+        except OSError:  # too big or locked: Claude Code may still load it
+            raw = b""
+        if b"\0" in raw:  # not text: never loaded
+            return
+        if imported and not is_under(real, home):
+            outside.append(real)
+        if hops < IMPORT_HOPS:
+            for target in import_paths(raw.decode("utf-8-sig", "replace"), os.path.dirname(path)):
+                visit(target, hops + 1, True)
+    for path, linked in instruction_files(cwd):
+        visit(path, 0, linked)
+    return outside
+
+
+def pending_imports(cwd, key):
+    """outside_imports when Claude Code would ask about them in a session in `cwd` (trust folder
+    `key`): there are some and it has no answer yet. An earlier No counts as an answer: it never
+    asks again. Empty when its state file can't be read."""
+    return outside_imports(cwd) if key and imports_answered(key) is False else []
+
+
+def with_imports(fingerprint, outside):
+    """A report's `fingerprint` that also covers the files `outside` it lists."""
+    return hashlib.sha256("\0".join([fingerprint or "", *outside]).encode("utf-8", "surrogatepass")).hexdigest() \
+        if outside else fingerprint
+
+
 def same_folder(a, b):
     try:
         return os.path.normcase(os.path.abspath(a)).rstrip("\\/") == os.path.normcase(os.path.abspath(b)).rstrip("\\/")
@@ -8462,11 +8728,18 @@ def refuse_trust(folder):
                           "Code's trust question on the computer.")
 
 
-def trust_runs(key, launched, cwd, report):
-    """TrustProject's `runs` for trust in `cwd` (its checkout `launched`), kept for `key`: first the
-    folder that gets the trust, that it stays and covers settings added later, then the report's list of what trusting it lets
+def trust_runs(key, launched, cwd, report, outside=()):
+    """TrustProject's `runs` for trust in `cwd` (its checkout `launched`), kept for `key`, and for the
+    files `outside` that its instructions import (outside_imports), in one last entry; `report` None:
+    for those alone. For trust, first the folder that gets the trust, that it stays and covers settings added later, then the report's list of what trusting it lets
     run, one entry per settings file, in full. The call must repeat it exactly, so Claude Code's
     permission prompt for it, where the user's own settings show one, shows all of it."""
+    imports = [f"Claude Code loads these files from outside {_escaped(cwd)} as instructions, because the project's "
+               "CLAUDE.md or rules files import them: " + ", ".join(_escaped(p) for p in outside)
+               + f". This yes is kept for {_escaped(key)}, stays until it is removed, and covers outside files imported "
+               "later too."] if outside else []
+    if report is None:
+        return imports
     if _trust_norm(key) == _trust_norm(cwd):
         where = f"Trust goes to {_escaped(key)} and stays until it is removed"
     elif _trust_norm(key) == _trust_norm(launched):
@@ -8475,14 +8748,15 @@ def trust_runs(key, launched, cwd, report):
         where = (f"The session opens in {_escaped(cwd)}; the trust is stored on the main checkout {_escaped(key)} "
                  "and stays until it is removed")
     where += "; settings added to this folder later are trusted too."
-    return [where] + [line[2:] for line in report.splitlines() if line.startswith("- ")]
+    return [where] + [line[2:] for line in report.splitlines() if line.startswith("- ")] + imports
 
 
-def trust_call(key, launched, cwd, report, fingerprint):
+def trust_call(key, launched, cwd, report, fingerprint, outside=()):
     """The TrustProject call that records trust in `cwd` (its checkout `launched`, kept for `key`)
-    for the report given."""
+    for the report given, and approves its `outside` imports; `report` None: only those."""
     return ("TrustProject " + json.dumps({"cwd": cwd, "report_id": fingerprint[:12],
-                                          "runs": trust_runs(key, launched, cwd, report)}, ensure_ascii=False))
+                                          "runs": trust_runs(key, launched, cwd, report, outside)},
+                                         ensure_ascii=False))
 
 
 def report_beside_runs(report):
@@ -8538,8 +8812,8 @@ UNREAD_REPORT = ("Some of its project settings couldn't be read (below), so noue
 
 
 def hold_for_answer(what, folder, on=True):
-    """While the user answers a report or warning only this server gave (`what` "report" or "home",
-    for `folder`), launch.py keeps the session here rather than move it to a newer server, which
+    """While the user answers a report or warning only this server gave (`what` "report", "imports" (a
+    report about outside imports alone) or "home", for `folder`), launch.py keeps the session here rather than move it to a newer server, which
     would ask again: up to AWAIT_SECONDS, or until the answer comes (on=False)."""
     if folder is None:
         return
@@ -8556,17 +8830,24 @@ def answered_report(key, launched, cwd):
     folder `key`): its wait ends. A report for another folder with the same trust folder still waits."""
     shown = _trust_reports.get(_trust_norm(key)) if key else None
     if shown and shown[:2] == (_trust_norm(launched), _trust_norm(cwd)):
-        hold_for_answer("report", key, False)
+        end_report_waits(key)
+
+
+def end_report_waits(key):
+    for what in ("report", "imports"):
+        hold_for_answer(what, key, False)
 
 
 def awaiting_answer():
-    """What a hold_for_answer still waits for ("report" or "home"), or None. Lapsed waits are dropped,
-    and so is a report's once its folder is trusted, at the computer too: answered without a call."""
+    """What a hold_for_answer still waits for ("report", "imports" or "home"), or None. Lapsed waits are
+    dropped, and so is a report's once its folder is trusted, or its imports answered, at the computer
+    too: answered without a call."""
     now = time.monotonic()
     with _awaiting_guard:
         waits = list(_awaiting.items())
     answered = [item for item, (deadline, folder) in waits
-                if deadline <= now or (item[0] == "report" and exactly_trusted(folder))]
+                if deadline <= now or (item[0] == "report" and exactly_trusted(folder))
+                or (item[0] == "imports" and imports_answered(folder))]
     with _awaiting_guard:
         for item in answered:
             if _awaiting.get(item) == dict(waits)[item]:  # not one set again meanwhile
@@ -8574,17 +8855,19 @@ def awaiting_answer():
         return next(iter(_awaiting), (None,))[0]
 
 
-def remember_report(key, launched, cwd, fingerprint, cancel=None, awaiting=True):
+def remember_report(key, launched, cwd, fingerprint, cancel=None, awaiting=True, trust=True):
     """Keep the report given for `key` (its checkout `launched`, folder `cwd`, `fingerprint`), once
     the result is going back: a cancelled call has shown the user nothing. `awaiting`:
     the result asks the user's yes, so the session waits for it here (hold_for_answer); otherwise any
-    wait ends."""
+    wait ends. `trust` False: the report asks only about outside imports."""
     check_cancel(cancel)
-    entry = (_trust_norm(key), (_trust_norm(launched), _trust_norm(cwd), fingerprint))
+    entry = (_trust_norm(key), (_trust_norm(launched), _trust_norm(cwd), fingerprint, trust))
 
     def keep():
         _trust_reports[entry[0]] = entry[1]
-        hold_for_answer("report", key, awaiting)
+        end_report_waits(key)
+        if awaiting:
+            hold_for_answer("report" if trust else "imports", key)
     on_sent(keep)  # dispatch keeps it when it sends the response, after its last cancellation check
 
 
@@ -8620,7 +8903,7 @@ def trust_subject(cwd):
 
 
 def trust_with_checks(cwd, key, launched, folders, notes, auto, exact, report_id=None, runs=None, cancel=None,
-                      seen=None):
+                      seen=None, trust=True, outside=()):
     """Record trust for `cwd` (kept for `key`; its checkout `launched`, its project settings in
     `folders`) through every check: no_trust_write, the projects folders, and either `auto`
     (a projects folder, with quiet settings) or TrustProject's `report_id` and
@@ -8628,7 +8911,9 @@ def trust_with_checks(cwd, key, launched, folders, notes, auto, exact, report_id
     fingerprint `seen`). The fingerprint, the folders, the trust folder and the checkout are checked
     again right before Claude Code's state file is replaced, and after: a change takes the write
     back. No other nouez server changes the file from the write through that check and any taking
-    back (claude_state_lock). None once recorded (with `notes` added to), else the result to give instead."""
+    back (claude_state_lock). With `outside` (pending_imports), the same write approves those imports,
+    and with `trust` False it approves only them. None once recorded (with `notes` added to), else the
+    result to give instead."""
     if trust_write_off():
         raise BridgeError(trust_write_off_text())
     if exact is None and state_unreadable():
@@ -8637,7 +8922,8 @@ def trust_with_checks(cwd, key, launched, folders, notes, auto, exact, report_id
         raise BridgeError(UNKNOWN_TRUST_KEY)
     refuse_trust(cwd)
     refuse_trust(key)  # the folder trust is kept for: a worktree's main checkout
-    report, fingerprint, complete, quiet = config_review_quiet(folders)
+    report, fingerprint, complete, quiet = config_review_quiet(folders) if trust else (None, "", True, True)
+    fingerprint = with_imports(fingerprint, outside)
     if not quiet:  # changed since quiet_trust_root looked: the report, as for any folder
         auto = None
     if not complete:
@@ -8647,17 +8933,20 @@ def trust_with_checks(cwd, key, launched, folders, notes, auto, exact, report_id
                           "OpenClaudeSession or RestoreClaudeConfig again, as before, for a fresh report, and show "
                           "the user that one. Nothing was changed.")
     if not auto and (report_id != fingerprint[:12] or seen != fingerprint
-                     or runs != trust_runs(key, launched, cwd, report)):
-        remember_report(key, launched, cwd, fingerprint, cancel)
+                     or runs != trust_runs(key, launched, cwd, report, outside)):
+        remember_report(key, launched, cwd, fingerprint, cancel, trust=trust)
         why = (" yet" if report_id is None else  # restore: its first report
-               ": its project settings have changed since that report"
+               f": its {'project settings' if not outside else 'project settings or outside imports' if trust else 'outside imports'}"
+               " have changed since that report"
                if report_id != fingerprint[:12] or seen != fingerprint else
                ": runs must repeat the report's list exactly, every entry, as the call below has it")
         return with_login_warning(" ".join(notes + [
-            f"Not trusted{why}. Show the user the list in this call (where the trust goes, then everything trusting "
-            f"{_escaped(key)} lets run as them), then make it: " + trust_call(key, launched, cwd, report, fingerprint)
+            (f"Not trusted{why}. Show the user the list in this call (where the trust goes, then everything trusting "
+             f"{_escaped(key)} lets run as them{IMPORTS_LAST if outside else ''}), then make it: " if trust else
+             f"Not recorded{why}. Show the user the list in this call (the files from outside the folder Claude Code "
+             "would load), then make it: ") + trust_call(key, launched, cwd, report, fingerprint, outside)
             + " with runs exactly as given: the user's own Claude Code settings decide whether Claude Code asks "
-            "them before it runs."]) + "\n\n" + report_beside_runs(report))
+            "them before it runs."]) + ("\n\n" + report_beside_runs(report) if trust else ""))
 
     def changed():
         """Why the trust can't stand as the folders and files are now, or None."""
@@ -8665,39 +8954,48 @@ def trust_with_checks(cwd, key, launched, folders, notes, auto, exact, report_id
         if (now_key is None or _trust_norm(now_key) != _trust_norm(key)
                 or _trust_norm(now_launched) != _trust_norm(launched)):
             return "the folder trust is kept for, or the checkout the session opens in, changed since the report."
-        _, now, whole = config_review(folders)
+        _, now, whole = config_review(folders) if trust else (None, "", True)
+        now = with_imports(now, outside and outside_imports(cwd))
         return (trust_problem(cwd) or trust_problem(key)
-                or (None if whole and now == fingerprint else "the folder's project settings changed since the report."))
+                or (None if whole and now == fingerprint else "the folder's project settings changed since the report."
+                    if not outside else "the folder's project settings or outside imports changed since the report."))
 
     def check():  # right before each replacement of the state file
         why = changed()
         if why:
-            raise BridgeError(f"Not recording trust: {why} Nothing was changed; repeat the original "
+            raise BridgeError(f"Not recording {what}: {why} Nothing was changed; repeat the original "
                               "OpenClaudeSession or RestoreClaudeConfig call for the new report and show it "
                               "to the user before asking again.")
-    state = claude_state_file()
+    state, what, former = claude_state_file(), answer_words(trust, outside), {}
     with claude_state_lock():
         try:
-            recorded, backup = trust_folder(cwd, expect=key, check=check)
+            if not trust:
+                recorded, backup = _record_trust(key, None, check, former)
+            else:
+                recorded, backup = trust_folder(cwd, expect=key, check=check, **({"former": former} if outside else {}))
         except StateUnchecked as e:  # written, but not read back
             moved = changed()
-            raise BridgeError(f"{e} nouez wrote the trust for {e.result} there" + (
-                f", and since then {moved} So that trust may stand though it shouldn't: look at "
-                f"projects[\"{e.result}\"].hasTrustDialogAccepted in {state} on the computer."
+            fields = " and ".join(former or ["hasTrustDialogAccepted"])
+            raise BridgeError(f"{e} nouez wrote the {what} for {e.result} there" + (
+                f", and since then {moved} So that {what} may stand though it shouldn't: look at "
+                f"projects[\"{e.result}\"].{fields} in {state} on the computer."
                 if moved else ", and the folder and its project settings are still as in the report.")) from None
         moved = backup and changed()
         if moved:  # changed while it was written: the record doesn't stay
             try:
-                _record_trust(recorded, False)
+                if outside:
+                    take_back(recorded, former)
+                else:
+                    _record_trust(recorded, False)
             except BridgeError as e:
-                raise BridgeError(f"Not recording trust: {moved} That changed while nouez wrote the trust for "
+                raise BridgeError(f"Not recording {what}: {moved} That changed while nouez wrote the {what} for "
                                   f"{recorded} in {state}, and taking it back failed ({e}), so it may still be "
-                                  "recorded there. Claude Code's settings from before the trust are backed up in "
+                                  "recorded there. Claude Code's settings from before that are backed up in "
                                   f"{backup}.") from None
-            raise BridgeError(f"Not recording trust: {moved} That changed while nouez wrote the trust, so it was "
+            raise BridgeError(f"Not recording {what}: {moved} That changed while nouez wrote the {what}, so it was "
                               f"taken back. Claude Code's settings as they were are backed up in {backup}. Claude "
                               "Code sessions can write that file at any moment: had one recorded the user's own "
-                              f"trust for {recorded} on the computer meanwhile, that would be taken back too.")
+                              f"{what} for {recorded} on the computer meanwhile, that would be taken back too.")
     if backup and auto:
         notes.append(f"Trusted {recorded} without a question: it is inside {auto}, one of the projects "
                      "folders, and its project settings run and allow nothing (" + report.rstrip(".")
@@ -8705,15 +9003,18 @@ def trust_with_checks(cwd, key, launched, folders, notes, auto, exact, report_id
                      f"would; the file as it was is backed up in {backup}. Tell the user in a line. Trust also "
                      "covers settings the project adds later.")
     elif backup:
-        notes.append(f"Recorded the user's trust in {recorded} in Claude Code's settings "
-                     f"({claude_state_file()}), as its trust dialog would. The file as it was is "
+        notes.append((f"Recorded the user's trust in {recorded}" if trust else
+                      f"Recorded the user's approval of the outside imports of {recorded}")
+                     + (" and approval of its outside imports" if trust and outside else "")
+                     + f" in Claude Code's settings ({claude_state_file()}), as its own dialog would. The file as it was is "
                      f"backed up in {backup}.")
     return None
 
 
 def trust_project(args, cancel=None, progress=None):
-    """TrustProject: record the user's trust in `cwd` for the report `report_id` this server gave
-    (OpenClaudeSession or RestoreClaudeConfig), whose list `runs` repeats. It only says what was trusted."""
+    """TrustProject: record the user's trust in `cwd`, or approval of its outside imports, or both, as the
+    report `report_id` this server gave asks (OpenClaudeSession or RestoreClaudeConfig), whose list
+    `runs` repeats. It only says what was recorded."""
     cwd = args.get("cwd")
     if not isinstance(cwd, str) or not rooted(cwd) or not os.path.isdir(cwd):
         raise BridgeError("cwd must be the absolute path of an existing folder.")
@@ -8721,22 +9022,25 @@ def trust_project(args, cancel=None, progress=None):
     if not isinstance(report_id, str) or not isinstance(runs, list) or not all(isinstance(r, str) for r in runs):
         raise BridgeError("TrustProject needs report_id (a string) and runs (the report's list, as strings), as "
                           "the OpenClaudeSession or RestoreClaudeConfig report gives them. Nothing was changed.")
-    cwd = os.path.abspath(cwd)
+    cwd = launch_spelling(os.path.abspath(cwd))
     key, _, launched, folders = trust_subject(cwd)
     exact = bool(key) and exactly_trusted(key)
+    outside = pending_imports(cwd, key)
     shown = _trust_reports.get(_trust_norm(key)) if key else None
     if shown and shown[:2] != (_trust_norm(launched), _trust_norm(cwd)):
         shown = None
-    if exact:
+    trust = shown[3] if shown else not exact  # a folder trusted only through one above it isn't given trust of its own
+    if not outside and (exact or not trust and exact is not None):
         answered_report(key, launched, cwd)
-        return with_login_warning(f"{key} is trusted already; nothing was changed.")
+        return with_login_warning(f"{key} is trusted already; nothing was changed." if trust or exact else
+                                  f"The outside imports of {key} need no answer now; nothing was changed.")
     notes = []
     stop = trust_with_checks(cwd, key, launched, folders, notes, None, exact, report_id, runs, cancel,
-                             seen=shown[2] if shown else None)
+                             seen=shown[2] if shown else None, trust=trust, outside=outside)
     if stop is not None:
         return stop
     answered_report(key, launched, cwd)
-    return with_login_warning(" ".join(notes))
+    return with_login_warning(" ".join(notes) or f"{key} has that answer already; nothing was changed.")
 
 
 def open_claude_session(args, cancel=None, progress=None):
@@ -8784,6 +9088,7 @@ def open_claude_session(args, cancel=None, progress=None):
     if effort is not None and effort not in CLAUDE_EFFORTS:
         raise BridgeError("effort must be one of " + ", ".join(CLAUDE_EFFORTS) + ".")
     notes = [" ".join([f"Created the folder {cwd}."] + starts)] if created else []
+    cwd = launch_spelling(cwd)
     trusted = folder_trusted(cwd)
     key, in_git, launched, folders = trust_subject(cwd)
     exact = bool(key) and exactly_trusted(key)
@@ -8801,11 +9106,15 @@ def open_claude_session(args, cancel=None, progress=None):
             return stop
         trusted = folder_trusted(cwd)
         exact, inherited = bool(key) and exactly_trusted(key), False
+    outside = pending_imports(cwd, key)
+    problem = (trust_write_off() and trust_write_off_text()) or trust_problem(cwd) or (key and trust_problem(key))
     if (trusted is False or inherited) and not flag(args, "open_untrusted"):
+        outside = () if problem else outside
         report, fingerprint, complete = config_review(folders)
-        problem = (trust_write_off() and trust_write_off_text()) or trust_problem(cwd) or (key and trust_problem(key))
+        fingerprint = with_imports(fingerprint, outside)
         if complete:
             remember_report(key, launched, cwd, fingerprint, cancel, not problem)  # wait for the user's yes only when one can record trust
+        last = IMPORTS_LAST if outside else ""
         if inherited:
             why = (f"Not opened: {_escaped(key)} is trusted only through a folder above it, and its .claude/settings.json "
                    "can make Claude Code ask the trust question for the folder itself, so a session there "
@@ -8823,14 +9132,14 @@ def open_claude_session(args, cancel=None, progress=None):
             return with_login_warning(" ".join(notes + [
                 "Not opened: OpenClaudeSession no longer records trust (trust=true is from nouez before 0.33). To "
                 "record the user's yes, first show the user the list in this call, made from the folder's settings "
-                "now (where the trust goes, then everything trusting the folder lets run as them), then make it: "
-                + trust_call(key, launched, cwd, report, fingerprint)
+                f"now (where the trust goes, then everything trusting the folder lets run as them{last}), then make it: "
+                + trust_call(key, launched, cwd, report, fingerprint, outside)
                 + " with runs exactly as given (the user's own Claude Code settings decide whether Claude Code asks "
                 "them before it runs). After TrustProject succeeds, call OpenClaudeSession again with these same "
                 "arguments, without trust."]))
         elif complete:
             ask = ("Show the user the list in this call (where the trust goes, then everything trusting the folder "
-                   "lets run as them), then make it: " + trust_call(key, launched, cwd, report, fingerprint)
+                   f"lets run as them{last}), then make it: " + trust_call(key, launched, cwd, report, fingerprint, outside)
                    + " with runs exactly as given (the user's own Claude Code settings decide whether Claude Code "
                    "asks them before it runs). It records their trust in Claude Code's settings as the trust "
                    "dialog would, backing the file up first. After TrustProject succeeds, call OpenClaudeSession "
@@ -8840,8 +9149,21 @@ def open_claude_session(args, cancel=None, progress=None):
         else:
             ask = UNREAD_REPORT
         return with_login_warning(" ".join(notes + [why, ask]) + "\n\n" + report)
+    if outside and trusted and not problem and not flag(args, "open_untrusted"):
+        fingerprint = with_imports("", outside)
+        remember_report(key, launched, cwd, fingerprint, cancel, trust=False)
+        return with_login_warning(" ".join(notes + [
+            f"Not opened: the instructions of {_escaped(cwd)} import files from outside the folder, so a session there "
+            "would wait at Claude Code's question about them (\"Allow external CLAUDE.md file imports?\") on the "
+            "computer and couldn't connect to the Claude app until someone answers it. Show the user the list in this "
+            "call, then make it: " + trust_call(key, launched, cwd, None, fingerprint, outside)
+            + " with runs exactly as given (the user's own Claude Code settings decide whether Claude Code asks them "
+            "before it runs). It records their yes in Claude Code's settings as its own question would, once for this "
+            "project, backing the file up first. After TrustProject succeeds, call OpenClaudeSession again with these "
+            "same arguments, resume kept. If they're at the computer and would rather answer there, use "
+            "open_untrusted=true."]))
     if exact:
-        hold_for_answer("report", key, False)  # trusted now: every report for it is answered
+        end_report_waits(key)  # trusted now: every report for it is answered
     else:
         answered_report(key, launched, cwd)  # the reported folder opened untrusted
     asks = []
@@ -8852,6 +9174,9 @@ def open_claude_session(args, cancel=None, progress=None):
         if any(os.path.isfile(os.path.join(f, ".mcp.json")) for f in (launched, cwd)):
             asks.append("its .mcp.json servers are approved separately, so Claude Code may ask before "
                         "connecting them")
+        if outside:
+            asks.append("its instructions import files from outside the folder, which Claude Code asks about once "
+                        "per project")
     try:
         before = claude_sessions()
     except Exception as e:  # only a check: never a reason not to open a new conversation
@@ -8905,7 +9230,8 @@ def open_claude_session(args, cancel=None, progress=None):
         remove_file(os.path.join(launches_folder(), launch + ".json"))
     if trusted is False:
         out += (" Warning: Claude Code hasn't been trusted in this folder yet, so the new session is "
-                "waiting at the trust question on the computer and won't connect until someone answers it there.")
+                "waiting at the trust question on the computer and won't connect until someone answers it there."
+                + (" Its question about files imported from outside the folder comes next." if outside else ""))
     elif trusted is None:
         out += (" Note: nouez can't tell whether Claude Code has been trusted in this folder (its settings "
                 "couldn't be read, or the git layout is unusual). If it hasn't, the session is waiting at "
@@ -16328,10 +16654,12 @@ def restore_list_text(items, copies, gone):
 def restore_trust(item, cancel=None):
     """Trust in the folder of a trust mark that is gone, through every check new trust goes through:
     at once when it is quiet inside a projects folder, else, inside one, its report and the
-    TrustProject call; outside the projects folders, refused."""
+    TrustProject call, which covers outside imports still to approve too; outside the projects
+    folders, refused."""
     cwd = os.path.abspath(item["path"])
     if not os.path.isdir(cwd):
         raise BridgeError(f"{cwd} isn't there any more, so there is no trust to bring back. Nothing was changed.")
+    cwd = launch_spelling(cwd)
     key, _, launched, folders = trust_subject(cwd)
     if key is None:
         raise BridgeError(UNKNOWN_TRUST_KEY)
@@ -16340,8 +16668,9 @@ def restore_trust(item, cancel=None):
     if exact:
         return with_login_warning(f"{key} is trusted already; nothing was changed.")
     notes = []
-    stop = trust_with_checks(cwd, key, launched, folders, notes, quiet_trust_root(cwd, key, folders), exact,
-                             cancel=cancel)
+    auto = quiet_trust_root(cwd, key, folders)
+    stop = trust_with_checks(cwd, key, launched, folders, notes, auto, exact, cancel=cancel,
+                             outside=() if auto else pending_imports(cwd, key))
     if stop is not None:
         return stop
     return with_login_warning(" ".join(notes) or f"{key} is trusted already; nothing was changed.")
@@ -16980,14 +17309,16 @@ def tool_schemas():
             "recorded, such as no_trust_write on or a settings file it can't read) after showing the user its list of what the "
             "folder's project settings would run (the user's own Claude Code settings decide "
             "whether Claude Code asks before it runs), then, once it succeeds, this same call again, resume kept; "
-            "outside them nouez records no trust, and open_untrusted lets the user answer at the computer."
+            "outside them nouez records no trust, and open_untrusted lets the user answer at the computer. "
+            "A project whose CLAUDE.md or rules files import files from outside its folder, trusted or not, gets such "
+            "a call too, listing those files, once per project: Claude Code would otherwise ask about them on the computer."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "cwd": {"type": "string", "description": "Absolute path of the project folder the session works in."},
                 "create": {"type": "boolean", "description": "Create the folder if it doesn't exist (its parent must exist), with git init (unless inside a git repository) and a starter CLAUDE.md. Use when the user asks for a session in a new folder."},
-                "open_untrusted": {"type": "boolean", "description": "Open the window even though Claude Code hasn't been trusted in the folder, so the user can answer the trust question on the computer. Default false. Set it only when the user asks for that."},
+                "open_untrusted": {"type": "boolean", "description": "Open the window even though Claude Code hasn't been trusted in the folder, or its outside imports aren't approved, so the user can answer Claude Code's question on the computer. Default false. Set it only when the user asks for that."},
                 "model": {"type": "string", "description": "Claude Code model alias or full name. Default: opus (the latest Opus). Set it only when the user asks for another model."},
                 "effort": {"type": "string", "enum": list(CLAUDE_EFFORTS), "description": "Effort level. Default: none passed, so Claude Code starts the session at its own (the user's saved level, else the model's default) and /effort can change it in the session; a CLAUDE_CODE_EFFORT_LEVEL the user set outranks both. Set it only when the user asks for a level."},
                 "name": {"type": "string", "description": "Session name, shown in the Claude app's session list: letters, digits, spaces, '.', '_' and '-', starting with a letter or digit, up to 64 characters. Default: the folder's name."},
@@ -17001,24 +17332,26 @@ def tool_schemas():
     {
         "name": "TrustProject",
         "description": (
-            "Record the user's trust in a project folder in Claude Code's settings, as its trust dialog "
+            "Record the user's trust in a project folder, or their yes to the files its instructions import from "
+            "outside it, or both, as the report's call lists, in Claude Code's settings, as its own dialogs "
             "would (backing the file up first): after showing the user the report OpenClaudeSession or "
             "RestoreClaudeConfig gave, with the arguments that report's call names; the user's own Claude Code "
             "settings decide whether Claude Code asks them before this call runs. Trusting lets the "
             "settings listed in runs, and any the folder adds later, run as the user, without Claude Code asking, "
             "until the trust is removed: the folder's hasTrustDialogAccepted set back to false in Claude Code's "
-            "state file (~/.claude.json), whose copy from before the change the result names. A quiet project opened or restored inside a projects folder is trusted "
+            "state file (~/.claude.json), whose copy from before the change the result names. The yes to outside "
+            "imports is kept once per project, and covers files imported later (hasClaudeMdExternalIncludesApproved there). A quiet project opened or restored inside a projects folder is trusted "
             "without this call. "
-            "nouez refuses a runs that isn't the report's whole list, a report_id for files that have changed "
-            "since, a report this nouez server didn't give, and a folder outside the projects folders. It only "
-            "says what was trusted."
+            "nouez refuses a runs that isn't the report's whole list, a report_id when the project settings or "
+            "the list of outside imports have changed since, a report this nouez server didn't give, and a folder outside the projects folders. It only "
+            "says what was recorded."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "cwd": {"type": "string", "description": "The folder to trust, as the report's TrustProject call names it."},
                 "report_id": {"type": "string", "description": "The report's id, as its call names it."},
-                "runs": {"type": "array", "items": {"type": "string"}, "description": "What will run as the user once trusted: the report's list, verbatim and whole, as its call names it."},
+                "runs": {"type": "array", "items": {"type": "string"}, "description": "What will run as the user once trusted, and the outside files that load: the report's list, verbatim and whole, as its call names it."},
             },
             "required": ["cwd", "report_id", "runs"],
         },
@@ -17667,6 +18000,10 @@ won't record trust here, or that some settings couldn't be read, don't trust fro
 answers on the computer. When nouez says it recorded trust without asking (a folder with no settings
 that run anything, inside a projects folder), tell the user, and that trust also
 covers settings the project adds later.
+
+When a project's instructions import files from outside its folder, Claude Code asks about them once per
+project. `OpenClaudeSession` then gives a `TrustProject` call listing those files, for a trusted folder
+too: show the list, make the call and open again, the same way.
 
 ## Not here
 
@@ -19510,6 +19847,7 @@ DISPATCHER_MD_EARLIER = {
     "d214059c86f43de36ca9416a4820462f21f3a083c404d64c1077d64423095741": "0.37.5",  # to 0.37.6
     "038a308161bd37861439f17446d852bb54f009e7b3d13e874a63163d6b28036b": "0.38.0",  # to 0.39.0
     "023b310d65e5f892425877e868a877c3263f2d4851e885992a3d9fd600a4e419": "0.40.0",  # to 0.47.0
+    "1ec7895fbce680d5681bae9262d17fcfcd68f0d4219b80fa100ba923721de887": "0.47.1",
 }
 DISPATCHER_MD_PROJECTS = "only directly inside `"  # what came before the projects folder in 0.23.0 and 0.24.0
 
@@ -21360,6 +21698,8 @@ def idle_reason():
     waiting = awaiting_answer()
     if waiting == "report":
         return "a trust report waits for the user's answer"
+    if waiting == "imports":
+        return "a report on outside imports waits for the user's answer"
     if waiting == "home":
         return "the home folder's warning waits for the user's answer"
     if any(t.is_alive() for t in _log_threads):

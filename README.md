@@ -128,7 +128,7 @@ Add the rules `allow-rule` prints to `permissions.allow` in `~/.claude/settings.
 | `CloseClaudeSession` | Close one |
 | `ShowClaudeWindow` | Show or hide one's window (Windows) |
 | `ListProjects` | List project folders |
-| `TrustProject` | Record your trust in a project folder |
+| `TrustProject` | Record your trust in a project folder, or your yes to files it imports from outside |
 | `NouezStatus` | Short status of everything |
 | `ComputerStatus` | The computer's CPU, memory, GPU and battery now (Windows) |
 | `OpenStatusScreen` | Open the status screen on the computer |
@@ -164,7 +164,7 @@ The tools you installed send the rest:
 - **Writers.** When Codex defaults to read-only in a new folder, nouez asks for writes to the project and temporary folders on the writer's turn, without sandbox network access. This request requires a Windows sandbox on Windows. Starting a writer and sending it work leave your Codex settings and trust list unchanged, except that Codex can record a new project as trusted when only an administrator's managed policy permits the writing. Wider access stays in effect, and explicit read-only settings and managed restrictions still apply when a writer starts. A writer can retain access it was granted even after you change the default to read-only. Stop it and start a new one to use the current defaults. Codex add-ons can act outside that sandbox. Antigravity and OpenCode use your own CLI permissions, which can allow edits, commands and access outside the project. No writer can answer interactive approval prompts. The instruction to wait for your request is guidance to Claude. The tools enforce separate roles and message kinds, and do not verify what you asked Claude.
 - **Git:** nouez runs git to save your changes for a review and to compare your project before and after OpenCode works. Git can then run filters set up in your git settings.
 - **The phone:** anyone signed in to your claude.ai account can use the dispatcher to open, resume, show, hide and close Claude Code sessions on your computer. Closing one ends its running work. They can also make project folders and add projects folders, even your whole home folder after a warning, unless you installed the dispatcher with `--no-projects`.
-- **Trust:** a trusted folder's settings, hooks and MCP servers can run, including ones added later. Before nouez records trust, it gives Claude a report of what would run. Your Claude Code permissions decide whether you are asked. The exception: inside a projects folder (picked by you, added from the phone, or the install default), a project whose settings run and allow nothing is trusted without asking, and the report comes after. To stop nouez recording trust, turn on its `no_trust_write` setting.
+- **Trust:** a trusted folder's settings, hooks and MCP servers can run, including ones added later. Before nouez records trust, it gives Claude a report of what would run. Your Claude Code permissions decide whether you are asked. The exception: inside a projects folder (picked by you, added from the phone, or the install default), a project whose settings run and allow nothing is trusted without asking, and the report comes after. Files a project's instructions import from outside its folder are listed for your yes too, once per project. To stop nouez recording either, turn on its `no_trust_write` setting.
 
 ### What it keeps
 
