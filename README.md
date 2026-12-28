@@ -83,7 +83,7 @@ $raw | & py -3 -I "C:/path/to/server.py" statusline --quiet
 $data = $raw | ConvertFrom-Json   # your own status line starts from here
 ```
 
-nouez ships the list it picks models from. In 0.43.0 the first Codex pick for reviews and writing is GPT-6.3 Astra at high effort. It needs [Codex 0.177.0 or later](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json#L4-L79). Ask Claude to check the budget to see which model nouez would pick for your task.
+nouez ships the list it picks models from. In 0.49.0 the first Codex pick for reviews and writing is GPT-6.3 Astra at high effort. It needs [Codex 0.177.0 or later](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json#L4-L79). Ask Claude to check the budget to see which model nouez would pick for your task.
 
 To also see live scores from [Artificial Analysis](https://artificialanalysis.ai), set `ARTIFICIAL_ANALYSIS_API_KEY` (a free key) as a Windows user environment variable.
 

@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.48.0"
+SERVER_VERSION = "0.49.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -2555,15 +2555,15 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
              picks={
                  "quick-check": ((2, 2, 'gpt-6.3-astra', 'low', "the strongest Codex model, at a quick check's level"),
                                  (3, 3, 'gpt-6.2-sol', 'low', "used when Astra isn't offered")),
-                 "re-check": ((1, 1, 'gpt-6.3-astra', 'medium', 'checking named fixes needs less than a first review'),
+                 "re-check": ((1, 0, 'gpt-6.3-astra', 'medium', 'checking named fixes needs less than a first review'),
                               (3, 3, 'gpt-6.2-sol', 'medium', "used when Astra isn't offered")),
                  "review": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model; it runs git and the tests itself'),
-                            (2, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
+                            (3, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
                  "bug-hunt": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model; it can run the failing test'),
                               (2, 1, 'gpt-6.2-sol', 'high', "used when Astra isn't offered")),
                  "draft": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model; it can read the code and run the tests; measured at max, sent at high'),
-                           (2, 3, 'gpt-6.2-sol', 'high', "used when Astra isn't offered; measured at max, sent at high")),
-                 "fact-check": ((2, 2, 'gpt-6.3-astra', 'high', 'a strong model for facts; measured at max, sent at high'),),
+                           (2, 2, 'gpt-6.2-sol', 'high', "used when Astra isn't offered; measured at max, sent at high")),
+                 "fact-check": ((2, 2, 'gpt-6.3-astra', 'high', "it knows the most, but guesses more often when it doesn't; measured at max, sent at high"),),
                  "research": ((1, 0, 'gpt-6.3-astra', 'high', 'the strongest Codex model, with web search and page reading'),),
                  "plan-critique": ((1, 1, 'gpt-6.3-astra', 'high', 'ask it about premises outright: it pushes back less often; measured at max, sent at high'),),
                  "other": ((1, 0, None, None, "the provider's default model"),),
@@ -2571,24 +2571,24 @@ register_ops("codex", find=None, reply=lambda *a, **k: codex_reply(*a, **k),
              # Its models' rows of the card for each topic and task, {name: {model: (group, the effort it was
              # measured at)}}: see measure_groups. Groups only, never a score.
              measures={
-                 "finance": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
-                 "strategy": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
-                 "legal": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "medical": {'gpt-6.2-sol': (3, 'max')},
+                 "finance": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "strategy": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "legal": {'gpt-6.3-astra': (3, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "medical": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
                  "engineering": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
                  "economics": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "terminal": {'gpt-6.2-sol': (2, 'max')},
-                 "long-pdf": {'gpt-6.2-sol': (1, 'max'), 'gpt-6.3-astra': (1, 'max')},
-                 "analysis": {'gpt-6.2-sol': (2, 'max')},
-                 "workflows": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "terminal": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "long-pdf": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
+                 "analysis": {'gpt-6.2-sol': (1, 'max')},
+                 "workflows": {'gpt-6.3-astra': (3, 'max'), 'gpt-6.2-sol': (5, 'max')},
                  "code": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
                  "hard-reasoning": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (4, 'max')},
-                 "medical-records": {'gpt-6.2-sol': (2, 'max')},
+                 "medical-records": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
                  "science-terminal": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
-                 "physics": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (4, 'max')},
+                 "physics": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
                  "legal-drafting": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (2, 'max')},
-                 "knowledge-work": {'gpt-6.3-astra': (2, 'max'), 'gpt-6.2-sol': (4, 'max')},
-                 "codebase-questions": {'gpt-6.3-astra': (4, 'max'), 'gpt-6.2-sol': (5, 'max')},
+                 "knowledge-work": {'gpt-6.3-astra': (1, 'max'), 'gpt-6.2-sol': (3, 'max')},
+                 "codebase-questions": {'gpt-6.3-astra': (4, 'max'), 'gpt-6.2-sol': (6, 'max')},
              },
              # Its own processes on the sessions page, its lines of NouezStatus's usage, and its consultants, which
              # are live sessions: listed over what its status_usage left open, each one's row made from the session.
@@ -4287,44 +4287,43 @@ register_ops("antigravity", rank=1, find=lambda *a, **k: agy_resolve(*a, **k),
              picks={
                  "quick-check": ((1, 0, 'gemini-4-carbon', 'low', "the strongest model at a quick check's level"),
                                  (2, 1, 'gemini-4-neon', 'low', "used when Carbon isn't offered"),
-                                 (4, 4, 'claude-opus-5-5', 'low', "on Google's Claude and GPT quota, not Claude Code's")),
-                 "re-check": ((1, 0, 'gemini-4-carbon', 'medium', 'checking named fixes needs less than a first review'),
+                                 (4, 4, 'claude-opus-5-5', 'low', "an older model kept as a backup, on Google's Claude and GPT quota, not Claude Code's")),
+                 "re-check": ((1, 1, 'gemini-4-carbon', 'medium', 'checking named fixes needs less than a first review'),
                               (2, 2, 'gemini-4-neon', 'medium', "used when Carbon isn't offered")),
-                 "review": ((1, 1, 'gemini-4-carbon', 'high', 'revision=true puts the diff in the message'),
-                            (1, 2, 'gemini-4-neon', 'high', 'revision=true puts the diff in the message')),
-                 "draft": ((1, 1, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's; measured at max, sent at high"),
-                           (2, 2, 'gemini-4-neon', 'high', "Gemini 4 Neon, on Google's Gemini quota; measured at xhigh, sent at high")),
-                 "fact-check": ((1, 0, 'gemini-4-neon', 'high', "when it doesn't know, it says so more often than most; measured at xhigh, sent at high"),
+                 "review": ((1, 1, 'gemini-4-neon', 'high', 'revision=true puts the diff in the message'),
+                            (2, 2, 'gemini-4-carbon', 'high', 'revision=true puts the diff in the message')),
+                 "draft": ((2, 1, 'gemini-4-neon', 'high', "Gemini 4 Neon, on Google's Gemini quota; measured at xhigh, sent at high"),
+                           (3, 3, 'claude-opus-5-5', 'high', "an older model kept as a backup, on Google's Claude and GPT quota, not Claude Code's")),
+                 "fact-check": ((1, 0, 'gemini-4-neon', 'high', 'a strong model for facts; measured at xhigh, sent at high'),
                                 (1, 1, 'gemini-4-carbon', 'high', "when it doesn't know, it says so more often than most")),
-                 "research": ((1, 1, 'gemini-4-carbon', 'high', 'in the same research group as Neon'),
-                              (1, 2, 'gemini-4-neon', 'xhigh', "Gemini 4 Neon at its top level; it can't open a page"),
-                              (2, 3, 'claude-opus-5-5', 'high', "on Google's Claude and GPT quota, not Claude Code's")),
+                 "research": ((1, 1, 'gemini-4-neon', 'xhigh', "Gemini 4 Neon at its top level; it can't open a page"),
+                              (2, 2, 'gemini-4-carbon', 'high', "used when Neon isn't offered"),
+                              (3, 3, 'claude-opus-5-5', 'high', "an older model kept as a backup, on Google's Claude and GPT quota, not Claude Code's")),
                  "plan-critique": ((1, 0, 'gemini-4-neon', 'xhigh', 'it says a premise is wrong often'),
-                                   (2, 2, 'gemini-4-hydrogen', 'xhigh', 'it says a premise is wrong most often, but is weaker overall')),
+                                   (2, 2, 'gemini-helium', 'xhigh', 'ask it about premises outright')),
                  "other": ((1, 1, None, None, "the provider's default model"),),
              },
              # Its models' rows of the card for each topic and task, {name: {model: (group, the effort it was
              # measured at)}}: see measure_groups. Groups only, never a score.
              measures={
-                 "finance": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'claude-opus-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
-                 "strategy": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
-                 "legal": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
-                 "medical": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
-                 "engineering": {'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
-                 "economics": {'claude-opus-5-5': (1, 'max'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'claude-sonnet-5-5': (4, 'max'), 'gemini-4-hydrogen': (4, 'xhigh')},
-                 "terminal": {'claude-sonnet-5-5': (1, 'max'), 'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'claude-opus-5-5': (2, 'max'), 'gemini-4-hydrogen': (3, 'xhigh')},
-                 "long-pdf": {'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (2, 'xhigh'), 'gemini-4-neon': (2, 'xhigh'), 'claude-opus-5-5': (3, 'max'), 'claude-sonnet-5-5': (3, 'max')},
-                 "analysis": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max')},
-                 "workflows": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-4-hydrogen': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max'), 'claude-opus-5-5': (4, 'max')},
-                 "code": {'claude-opus-5-5': (1, 'max'), 'gemini-4-neon': (2, 'xhigh'), 'claude-sonnet-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-hydrogen': (4, 'xhigh')},
-                 "hard-reasoning": {'gemini-4-neon': (2, 'xhigh'), 'claude-opus-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-hydrogen': (5, 'xhigh'), 'claude-sonnet-5-5': (6, 'max')},
-                 "medical-records": {'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (3, 'xhigh'), 'claude-opus-5-5': (4, 'max'), 'gemini-4-carbon': (5, 'high'), 'gemini-4-hydrogen': (5, 'xhigh')},
-                 "multi-document": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max')},
-                 "science-terminal": {'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'claude-opus-5-5': (5, 'max'), 'claude-sonnet-5-5': (6, 'max'), 'gemini-4-hydrogen': (7, 'xhigh')},
-                 "physics": {'claude-opus-5-5': (2, 'max'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh'), 'gemini-4-neon': (4, 'xhigh'), 'claude-sonnet-5-5': (5, 'max')},
-                 "legal-drafting": {'claude-opus-5-5': (3, 'max'), 'gemini-4-carbon': (3, 'high'), 'gemini-4-neon': (3, 'xhigh'), 'claude-sonnet-5-5': (4, 'max')},
-                 "knowledge-work": {'claude-opus-5-5': (1, 'max'), 'claude-sonnet-5-5': (1, 'max'), 'gemini-4-neon': (3, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'gemini-4-hydrogen': (5, 'xhigh')},
-                 "codebase-questions": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh')},
+                 "finance": {'gemini-4-neon': (1, 'xhigh'), 'gemini-helium': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'claude-opus-5-5': (4, 'max')},
+                 "strategy": {'gemini-4-neon': (1, 'xhigh'), 'gemini-helium': (2, 'xhigh'), 'gemini-4-carbon': (3, 'high'), 'claude-opus-5-5': (5, 'max')},
+                 "legal": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'gemini-helium': (2, 'xhigh'), 'claude-opus-5-5': (5, 'max')},
+                 "medical": {'gemini-4-neon': (1, 'xhigh'), 'gemini-helium': (2, 'xhigh'), 'gemini-4-carbon': (3, 'high'), 'claude-opus-5-5': (5, 'max')},
+                 "engineering": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'gemini-helium': (2, 'xhigh'), 'claude-opus-5-5': (4, 'max')},
+                 "economics": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'gemini-helium': (2, 'xhigh'), 'claude-opus-5-5': (4, 'max')},
+                 "terminal": {'gemini-4-carbon': (1, 'high'), 'gemini-4-neon': (1, 'xhigh'), 'gemini-helium': (2, 'xhigh'), 'claude-opus-5-5': (3, 'max')},
+                 "long-pdf": {'gemini-4-carbon': (3, 'high'), 'gemini-4-neon': (3, 'xhigh'), 'gemini-helium': (4, 'xhigh'), 'claude-opus-5-5': (5, 'max')},
+                 "analysis": {'claude-opus-5-5': (2, 'max')},
+                 "workflows": {'gemini-4-neon': (1, 'xhigh'), 'gemini-helium': (2, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'claude-opus-5-5': (6, 'max')},
+                 "code": {'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (3, 'high'), 'gemini-helium': (3, 'xhigh'), 'claude-opus-5-5': (4, 'max')},
+                 "hard-reasoning": {'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (3, 'high'), 'gemini-helium': (4, 'xhigh'), 'claude-opus-5-5': (5, 'max')},
+                 "medical-records": {'gemini-helium': (2, 'xhigh'), 'gemini-4-neon': (3, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'claude-opus-5-5': (5, 'max')},
+                 "science-terminal": {'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (3, 'high'), 'gemini-helium': (4, 'xhigh'), 'claude-opus-5-5': (5, 'max')},
+                 "physics": {'gemini-4-neon': (2, 'xhigh'), 'gemini-helium': (3, 'xhigh'), 'gemini-4-carbon': (4, 'high'), 'claude-opus-5-5': (5, 'max')},
+                 "legal-drafting": {'gemini-4-carbon': (3, 'high'), 'gemini-4-neon': (3, 'xhigh'), 'claude-opus-5-5': (4, 'max')},
+                 "knowledge-work": {'gemini-helium': (1, 'xhigh'), 'gemini-4-neon': (2, 'xhigh'), 'gemini-4-carbon': (3, 'high'), 'claude-opus-5-5': (4, 'max')},
+                 "codebase-questions": {'gemini-4-neon': (1, 'xhigh'), 'gemini-4-carbon': (2, 'high'), 'gemini-4-hydrogen': (3, 'xhigh'), 'gemini-helium': (5, 'xhigh')},
              },
              # Its own processes on the sessions page, and its lines of NouezStatus's usage.
              processes=lambda procs: agy_processes(procs),
@@ -11425,10 +11424,12 @@ CONSULT_PICK_KINDS = ("quick-check", "re-check", "review", "bug-hunt", "plan-cri
 # and a task. Each connector registers its models' groups on each (`measures`).
 PICK_TOPICS = ("finance", "legal", "medical", "economics", "strategy", "engineering")
 PICK_TASKS = ("terminal", "long-pdf", "analysis", "workflows", "code", "hard-reasoning", "medical-records",
-              "multi-document", "science-terminal", "physics", "legal-drafting", "knowledge-work",
+              "science-terminal", "physics", "legal-drafting", "knowledge-work",
               "codebase-questions")
 # The kinds whose groups no topic or task changes.
 FIXED_KINDS = ("plan-critique", "fact-check", "write-code", "other")
+# How the reason of a card pick with no current score starts (tools/weekly/analyse.py writes it).
+BACKUP_WHY = "an older model kept as a backup"
 # The tasks whose work may have to run commands, which only a connector that `runs_commands` can.
 COMMAND_TASKS = ("terminal", "science-terminal")
 
@@ -11879,8 +11880,9 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
         if kind != "other":
             why.append(f"{measure} group {best['group']} of the card, among the {kind} picks" if measure
                        else f"group {best['group']} of the card for {kind}")
-        # The row's own reason is about the kind's order, which a measure replaces.
-        if best["why"] and not (measure and best["row_why"]):
+        # The row's own reason is about the kind's order, which a measure replaces, but for a backup's.
+        backup = (best["why"] or "").startswith(BACKUP_WHY)
+        if best["why"] and (backup or not (measure and best["row_why"])):
             why.append(best["why"])
         # The first tie step that set it above another pick with the same usage and group (against
         # another subscription, usually, before another model on the same one).
@@ -11891,7 +11893,7 @@ def pick_consultant(kind, state, now, revision=False, provider=None, scores=None
             why.append(f"{best['title']} {best['unused'][1]}" if step == 3 else
                        f"of the group, the most left: {best['title']} with {best['left']:.0f}% left" if step == 4 else
                        "of the group, the lower effort" if step == 5 else "of the group, the first in the card's order")
-        if measure and best.get("measured") and best["measured"] != best["effort"]:
+        if measure and not backup and best.get("measured") and best["measured"] != best["effort"]:
             why.append(f"{measure} measured at {best['measured']}, sent at {best['effort']}")
     info = []  # shown on lines of their own, never used to pick
     if kind in FIXED_KINDS and kind != "other":  # its groups stay; the named topic or task is shown
@@ -17225,7 +17227,7 @@ def tool_schemas():
                 "effort": {"type": "string", "maxLength": 200, "description": (optional_text(effort[:1].upper() + effort[1:], after=" for this message and later ones, such as low, medium, high or xhigh; which levels exist depends on the model. Default: as for model. Pass one only when the user asked for it.") + optional_text(wording("message_effort"), " ")).strip() or "Reasoning effort for the message."},
                 "family": {"type": "string", "maxLength": 20, "description": " ".join(filter(None, (send_family, writer_family))) or NO_CONNECTOR},
                 "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check, write-code and other, nouez then ranks the kind's picks by the card's groups on it."},
-                "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, multi-document, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
+                "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
                 "kind": {"type": "string", **({"enum": kinds} if kinds else {}), "description": "What kind of consultation this is" + (" (other when none fits)" if "other" in kinds else "") + ", also recorded in the user's usage log (nouez/usage-log.jsonl on this computer)." + optional_text(wording("review_help"), " ") + (" Use write-code only on a writer, without revision or a blind opinion. A writer takes no other kind." if readers else "") + optional_text(wording("kind_help"), " ")},
                 "reason": {"type": "string", "description": f"Optional: one line on why this consultant, model and effort, for the same log (up to {REASON_CHARS} characters). Never the message itself."},
                 "wait": wait_schema(SEND_WAIT_SECONDS),
@@ -17484,7 +17486,7 @@ def tool_schemas():
                 "provider": {"type": "string", **({"enum": providers} if providers else {}), "description": f"Only when the user named a provider{optional_text(wording('ask', ', '), ' (', ')')}: {'limit the budget to that provider' if writer_report else 'suggest a model and effort on that one'}.{optional_text(wording('budget_provider'), ' ')}"},
                 "family": {"type": "string", "maxLength": 20, "description": " ".join(filter(None, (budget_family, writer_family))) or NO_CONNECTOR},
                 "topic": {"type": "string", "enum": list(PICK_TOPICS), "description": "Optional: the subject of the work, when it is one of these; for kinds other than plan-critique, fact-check, write-code and other, nouez then ranks the kind's picks by the card's groups on it."},
-                "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, multi-document, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
+                "task": {"type": "string", "enum": list(PICK_TASKS), "description": "Optional: what the work is, when it is one of these, ranked like topic and before it: terminal (running and diagnosing commands), long-pdf (long documents and PDFs), analysis (spreadsheets, numbers), workflows (SaaS and business workflows), code (writing code), hard-reasoning, medical-records, science-terminal (scientific computing), physics, legal-drafting (drafting, contract analysis), knowledge-work (professional work products), codebase-questions (explaining code)."},
                 "revision": {"type": "boolean", "description": "Choose a model for a send with revision=true. As for a review, exclude Claude models. Default false." if readers else "Revision reviews are unavailable with the connected consultants."},
                 "details": {"type": "boolean", "description": "With a kind, also show each subscription's usage windows, the models and the benchmark scores. Default false: with a kind, only the suggestion and its notes." + budget_options},
                 "refresh": {"type": "boolean", "description": "Fetch the model scores again now if the saved ones are over an hour old, and show them. Default false; pass true only when the user asks for fresh scores." + budget_options},
