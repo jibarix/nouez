@@ -1,3 +1,15 @@
 {
-  "hooks": {}
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/speak.py\" \"${CLAUDE_PLUGIN_DATA}\"",
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
 }

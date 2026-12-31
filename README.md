@@ -83,7 +83,7 @@ $raw | & py -3 -I "C:/path/to/server.py" statusline --quiet
 $data = $raw | ConvertFrom-Json   # your own status line starts from here
 ```
 
-nouez ships the list it picks models from. In 0.49.0 the first Codex pick for reviews and writing is GPT-6.3 Astra at high effort. It needs [Codex 0.177.0 or later](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json#L4-L79). Ask Claude to check the budget to see which model nouez would pick for your task.
+nouez ships the list it picks models from. In 0.50.0 the first Codex pick for reviews and writing is GPT-6.3 Astra at high effort. It needs [Codex 0.177.0 or later](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json#L4-L79). Ask Claude to check the budget to see which model nouez would pick for your task.
 
 To also see live scores from [Artificial Analysis](https://artificialanalysis.ai), set `ARTIFICIAL_ANALYSIS_API_KEY` (a free key) as a Windows user environment variable.
 
@@ -131,6 +131,7 @@ Add the rules `allow-rule` prints to `permissions.allow` in `~/.claude/settings.
 | `TrustProject` | Record your trust in a project folder, or your yes to files it imports from outside |
 | `NouezStatus` | Short status of everything |
 | `ComputerStatus` | The computer's CPU, memory, GPU and battery now (Windows) |
+| `SpokenReplies` | Read a session's replies aloud on the computer, or stop (Windows) |
 | `OpenStatusScreen` | Open the status screen on the computer |
 | `CloseStatusScreen` | Close it (dispatcher only) |
 | `NouezSettings` | Show or change nouez's settings |
@@ -149,6 +150,7 @@ nouez sends no telemetry. The web requests it makes itself:
 |---|---|
 | GitHub | Check for a new release. `NOUEZ_NO_UPDATE_CHECK=1` turns it off |
 | Artificial Analysis | Model scores, only if you set a key; it sends the key |
+| GitHub and Hugging Face | The spoken replies voice: five pinned files, once, the first time you turn spoken replies on, following HTTPS redirects to their download sites; no key or sign-in. Pocket TTS then runs on your computer with your Windows permissions |
 
 The tools you installed send the rest:
 
@@ -164,6 +166,7 @@ The tools you installed send the rest:
 - **Writers.** When Codex defaults to read-only in a new folder, nouez asks for writes to the project and temporary folders on the writer's turn, without sandbox network access. This request requires a Windows sandbox on Windows. Starting a writer and sending it work leave your Codex settings and trust list unchanged, except that Codex can record a new project as trusted when only an administrator's managed policy permits the writing. Wider access stays in effect, and explicit read-only settings and managed restrictions still apply when a writer starts. A writer can retain access it was granted even after you change the default to read-only. Stop it and start a new one to use the current defaults. Codex add-ons can act outside that sandbox. Antigravity and OpenCode use your own CLI permissions, which can allow edits, commands and access outside the project. No writer can answer interactive approval prompts. The instruction to wait for your request is guidance to Claude. The tools enforce separate roles and message kinds, and do not verify what you asked Claude.
 - **Git:** nouez runs git to save your changes for a review and to compare your project before and after OpenCode works. Git can then run filters set up in your git settings.
 - **The phone:** anyone signed in to your claude.ai account can use the dispatcher to open, resume, show, hide and close Claude Code sessions on your computer. Closing one ends its running work. They can also make project folders and add projects folders, even your whole home folder after a warning, unless you installed the dispatcher with `--no-projects`.
+- **Spoken replies:** when you turn them on for a session (from the phone or at the computer), each reply it finishes is read aloud on the computer's speakers, so anyone near it hears it. The voice is Kyutai's [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) (its `jane` voice), which nouez downloads the first time you turn them on (about 76 MB, pinned files checked against their SHA-256; see [What leaves your computer](#what-leaves-your-computer)); where it can't run, Windows' Zira voice reads instead. Windows only. The plugin's one hook runs after every reply of every session, in the background; it only checks a file and stops while no session has spoken replies on.
 - **Trust:** a trusted folder's settings, hooks and MCP servers can run, including ones added later. Before nouez records trust, it gives Claude a report of what would run. Your Claude Code permissions decide whether you are asked. The exception: inside a projects folder (picked by you, added from the phone, or the install default), a project whose settings run and allow nothing is trusted without asking, and the report comes after. Files a project's instructions import from outside its folder are listed for your yes too, once per project. To stop nouez recording either, turn on its `no_trust_write` setting.
 
 ### What it keeps
@@ -180,6 +183,8 @@ In `%LOCALAPPDATA%\nouez`. Setup backs up the `settings.json` files it edits bes
 | Phone dispatcher logs (can contain session links) | About 1 MB each, plus one older copy |
 | nouez's settings, and its latest saved usage (with paths of Claude Code's conversation files), scores and sign-in dates | Replaced when they change |
 | Copies of `~/.claude.json` (can contain secrets) | Newest 20 |
+| Which Claude Code sessions have spoken replies on (process numbers, never text) | Until the first change after no running session has them on |
+| The spoken replies voice (Pocket TTS, its model and voice, about 90 MB) | Kept until you delete it |
 | Usage log: projects, consultants, models and reasons for consulting (the `no_usage_log` setting turns it off) | A new one starts at 20 MB or 30 days; old ones stay a year, up to 100 MB |
 
 Clean-up happens when nouez runs. Uninstalling leaves this folder, the dispatcher's folder and the settings backups; delete them yourself if you want them gone. Codex, Antigravity, OpenCode and Claude Code also keep their own history, which nouez doesn't clean up.
@@ -195,3 +200,5 @@ Bugs and ideas: see [CONTRIBUTING.md](CONTRIBUTING.md).
 ## License
 
 [MIT](LICENSE)
+
+Spoken replies use [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) by Kyutai (MIT), downloaded on first use, not shipped with nouez. Its model weights are licensed by Kyutai under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); the `jane` voice comes from speaker p339 of the [VCTK corpus](https://datashare.ed.ac.uk/handle/10283/3443) (CC BY 4.0).

@@ -23,5 +23,5 @@ with `nouez-`.
 3. Tell the user the last step is theirs to choose: `claude plugin uninstall <the plugin's id>` in
    a terminal (the id is `nouez@` and the marketplace's name, as `claude plugin list` shows it),
    which may also delete the plugin's data folder (the copy nouez ran from). nouez's
-   settings, cache and usage log stay, in `%LOCALAPPDATA%\nouez`; say so. Offer to run the uninstall;
+   settings, cache, usage log and downloaded voice (about 90 MB) stay, in `%LOCALAPPDATA%\nouez`; say so. Offer to run the uninstall;
    run it only on a yes.

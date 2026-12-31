@@ -70,7 +70,7 @@ except OSError:
     LOADED_STAMP = None
 
 SERVER_NAME = "nouez"
-SERVER_VERSION = "0.49.0"
+SERVER_VERSION = "0.50.0"
 # MCP protocol versions this server answers to, newest first. Nothing nouez uses changed
 # between them; a client asking for any other version is offered the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")  # legacy: chosen by initialize
@@ -6306,7 +6306,7 @@ def retire_arrange_setting():
 
 
 CLI_USAGE = ("usage: server.py                (the MCP server Claude Code starts)\n"
-             "       server.py wait|claude|top|dispatcher|doctor|settings|prompts|restore|statusline|setup|allow-rule ...")
+             "       server.py wait|claude|top|dispatcher|doctor|settings|prompts|restore|statusline|setup|allow-rule|speak ...")
 RETIRED_COMMANDS = {"arrange": "`server.py arrange` was removed in 0.33.0: nouez no longer arranges windows."}
 
 
@@ -16944,6 +16944,704 @@ def computer_lines(reading):
     return "\n".join(lines)
 
 
+# --- Spoken replies ------------------------------------------------------------------
+# SpokenReplies turns them on or off for the Claude Code process this server serves (its pid and
+# creation time, so a resumed conversation in a new process starts silent and /clear keeps them).
+# The plugin's Stop hook (hooks/speak.py, then `server.py speak`) reads each finished reply aloud
+# in Kyutai's Pocket TTS with its jane voice, which turning them on first downloads (pinned files,
+# each checked by its SHA-256, into nouez's folder), or in Windows' own speech (Zira, through the
+# system PowerShell) when Pocket TTS isn't there or fails. The text goes on each program's input,
+# never on a command line. One voice at a time on the computer: the `server.py speak` reading is the
+# speaker, and a new reply ends the one being read (and what it started), whichever session it came
+# from. voice.json in the dispatcher's folder:
+# {"on": [[pid, start], ...], "speaker": {"pid", "start", "for": [pid, start]}, "latest": ns}: "latest" is
+# when the newest reading's hook started (the reply's end), so a reading whose hook started earlier but
+# got here later is dropped. Removed at a change that finds no session with them on.
+
+VOICE_FILE = "voice.json"
+VOICE_NAME = "Microsoft Zira Desktop"  # Windows' US English voice; the default voice when it is missing
+SPEAK_SCRIPT = (
+    "[Console]::InputEncoding = [Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); "
+    "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    f"try {{ $s.SelectVoice('{VOICE_NAME}') }} catch {{}}; $s.Speak($t)"
+)
+# Pocket TTS, pinned (approved by the owner 2026-12-30): release v4.0.2's Windows x86-64 build (its
+# files say 4.0.1), Kyutai's english_7m_refl_2026-10 model without voice cloning and its jane voice,
+# with the model's config from the same release. Each is (name, url, size, sha256); the program is
+# taken out of the zip. The model is under CC BY 4.0 (Kyutai), jane too (VCTK's speaker p339).
+POCKET_VERSION = "pocket-tts-4.0.2-english_7m_refl_2026-10-jane"  # its folder under nouez's voice folder
+POCKET_HF = "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/"
+POCKET_DOWNLOADS = (
+    ("pocket-tts.zip", "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.2/"
+     "pocket-tts-4.0.1-x86_64-pc-windows-msvc.zip",
+     7915949, "db301fa2fc146f9e7c05a2e14338ff7080cd0a6fd0611a7e80d3915f33726623"),
+    ("model.safetensors", POCKET_HF + "a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_7m_refl_2026-10/"
+     "model.safetensors", 66482920, "30df0cd7bf42c0ec0ad40dd33869ed6dfef0a16318ac585f29d95b45d3287dd3"),
+    ("tokenizer.model", POCKET_HF + "08ffc58775e62aad9409511b9591c9af626270f3/languages/english_7m_refl_2026-10/"
+     "tokenizer.model", 59339, "d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6"),
+    ("jane.safetensors", POCKET_HF + "0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages/english_7m_refl_2026-10/"
+     "embeddings/jane.safetensors", 1223056, "9e89881aa46f05efa038f9bb3a46bdb89ce580dc1d079acdbe44ba0b5ce4eca7"),
+    ("kyutai.yaml", "https://raw.githubusercontent.com/kyutai-labs/pocket-tts/v4.0.2/pocket_tts/config/"
+     "english_7m_refl_2026-10.yaml", 2132, "da09ff38ac9f818b007e5087b372b11c1bbb3934e3876433ddbd3cd7aad273a7"),
+)
+POCKET_EXE = ("pocket-tts-4.0.1-x86_64-pc-windows-msvc/pocket-tts.exe", 22132224,
+              "a18c7a1e366629db14e679d8751af79fd9373168d35b37093324699897e2d36a")
+POCKET_FILES = ("pocket-tts.exe", "model.safetensors", "tokenizer.model", "jane.safetensors", "voice.yaml")
+DOWNLOAD_TIMEOUT = 30  # seconds a download may wait for the next bytes
+POCKET_STALL = 20  # seconds a reading may wait for Pocket TTS's next audio before Zira reads the rest
+POCKET_PIECE = 200  # characters: lines are read in pieces of at least this many, one Pocket TTS run each
+SPEECH_CONTAINER = re.compile(  # the quote marks, list markers and indentation a line starts with
+    r"^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$))[ \t]?)*[ \t]*")
+SPEECH_INSIDE = re.compile(r"^(?:[ \t]*>[ \t]?)*[ \t]*")  # inside a block: quote marks and indentation only
+SPEECH_FENCE = re.compile(r"(`{3,}|~{3,})")
+SPEECH_LIST_END = re.compile(r"#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|`{3}|~{3}")  # can't continue a list item's paragraph
+SPEECH_QUOTES = re.compile(r"^(?:[ ]{0,3}>[ ]?)*")  # quote marks alone, each indented at most 3 columns
+
+
+def speech_container(line, container=SPEECH_CONTAINER):
+    """(where, width, base, item, body): the line's quote nesting as its quote marks alone, the
+    columns its container and indentation take (a list marker counts as its width in spaces), the
+    columns up to its last quote mark or list marker and the space after it (where its text would
+    start without indentation), whether that last one is a list marker, and the rest of the line.
+    Inside an open block, container=SPEECH_INSIDE: a list marker there is the block's text."""
+    lead = container.match(line).group()
+    blank = lambda part: re.sub(r"[-*+]|\d{1,9}[.)]", lambda m: " " * len(m.group()), part.expandtabs(4))
+    flat = blank(lead)
+    marks = list(re.finditer(r"(?:>|[-*+]|\d{1,9}[.)])[ \t]?", lead))
+    base = len(blank(lead[:marks[-1].end()])) if marks else 0
+    return flat.replace(" ", ""), len(flat), base, bool(marks) and marks[-1].group()[0] != ">", line[len(lead):]
+
+
+def without_code(text):
+    """text with each code block, fenced or indented, also one inside a quote or a list item, as one
+    line "Code omitted." A fenced block closes only on a fence of its own character at least as
+    long, in the opening fence's quote and list nesting and indented at most 3 columns past that
+    nesting (CommonMark), or at the end of the text, so a fence shown inside a code block doesn't
+    close it. An indented block starts after a blank line, on a line indented 4 or more columns past
+    its quote or the list item it is in, and goes on through such lines and blank ones; a list
+    item's paragraph indented that far is left out with it."""
+    out, fence, indented, blank, item = [], None, False, True, 0
+    for line in text.splitlines():
+        where, width, base, is_item, body = speech_container(line, SPEECH_INSIDE if fence else SPEECH_CONTAINER)
+        if fence:
+            char, length, at, opened_base = fence
+            if where == at and width - opened_base <= 3 \
+                    and re.fullmatch(re.escape(char) + "{%d,}[ \t]*" % length, body):
+                fence = None
+            continue
+        if not body.strip():
+            blank = True
+            continue
+        flat = line.expandtabs(4)  # indentation first: a marker in an indented block is its text
+        quotes = SPEECH_QUOTES.match(flat).group()
+        column = len(flat) - len(flat[len(quotes):].lstrip(" "))
+        if (blank or indented) and column - max(len(quotes), item) >= 4:
+            if not indented:
+                out.append("Code omitted.")
+            indented = True
+            blank = False
+            continue
+        if is_item:
+            item = base  # its text's column: the item's own lines are indented from there
+        elif width < item and (blank or SPEECH_LIST_END.match(body)):
+            item = 0  # a paragraph after the list, or a heading, rule or fence that ends it
+        indented = blank = False
+        opened = SPEECH_FENCE.match(body)
+        if opened and not (opened.group(1)[0] == "`" and "`" in body[opened.end():]):
+            inside = 0 if is_item or width < item else item  # a fence in a list item's text is measured from it
+            fence = (opened.group(1)[0], len(opened.group(1)), where, max(base, inside))
+            out.append("Code omitted.")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def speech_text(text):
+    """A reply's markdown as text to read aloud: each fenced code block becomes "code omitted",
+    links their text, and markdown's marks, table bars and bare addresses go."""
+    text = without_code(str(text or ""))
+    # [text](url), ![alt](url), also with parentheses in the address or a title after it
+    text = re.sub(r"!?\[([^\]]*)\]\((?:<[^>\n]*>|(?:[^()\s]|\([^()\s]*\))*)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)",
+                  r"\1", text)
+    text = re.sub(r"https?://\S+", "a link", text)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if re.fullmatch(r"\|?[\s:|-]*-[\s:|-]*\|?", line) or re.fullmatch(r"[-*_]{3,}", line):
+            continue  # a table's separator row, a horizontal rule
+        line = re.sub(r"^(#{1,6}|>+|[-*+])\s+", "", line)
+        if "|" in line:  # a table row: its cells, in order
+            line = ", ".join(c.strip() for c in line.strip("|").split("|") if c.strip())
+        line = re.sub(r"(\*\*|__|~~)(.+?)\1", r"\2", line)
+        line = re.sub(r"(?<!\w)\*(\S.*?)\*(?!\w)", r"\1", line)
+        line = line.strip()
+        if line:
+            lines.append(line if line[-1] in ".!?:;," else line + ".")
+    return "\n".join(lines)
+
+
+def serving_claude():
+    """(pid, creation time) of the Claude Code session this process runs under: the nearest process
+    above it that Claude Code's registry lists as a running session. None when there is none."""
+    if os.name != "nt":
+        return None
+    sessions = {s["pid"]: s["start"] for s in claude_sessions()}
+    for pid in _ancestor_pids():
+        if pid in sessions:
+            return pid, sessions[pid]
+    return None
+
+
+def voice_state():
+    """voice.json as {"on": [[pid, start], ...], "speaker": {...} or None}; empty when absent or unreadable."""
+    try:
+        data = read_json_file(dispatcher_file(VOICE_FILE)) or {}
+    except OSError:
+        data = {}
+    listed = data.get("on")
+    on = [list(e) for e in (listed if isinstance(listed, list) else []) if isinstance(e, list) and len(e) == 2
+          and all(isinstance(x, int) and not isinstance(x, bool) for x in e)]
+    speaker = data.get("speaker")
+    ok = isinstance(speaker, dict) and all(isinstance(speaker.get(k), int) for k in ("pid", "start")) \
+        and isinstance(speaker.get("for"), list)
+    latest = data.get("latest")
+    return {"on": on, "speaker": speaker if ok else None,
+            "latest": latest if isinstance(latest, int) and not isinstance(latest, bool) else 0}
+
+
+def update_voice(change):
+    """Apply `change` to voice_state() under a lock shared by every nouez process, dropping sessions
+    that have ended, and write it. The state as written. BridgeError when it can't."""
+    lock = FileLock(dispatcher_file("voice.lock"), LOCK_SECONDS,
+                    "Another nouez process is changing spoken replies; nothing was changed. Try again.")
+    with lock:
+        state = voice_state()
+        state["on"] = [e for e in state["on"] if process_start(e[0]) == e[1]]
+        result = change(state)
+        if not state["on"]:  # none on: no file, so the hook after every reply stops at that
+            try:
+                os.remove(dispatcher_file(VOICE_FILE))
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                raise BridgeError(f"Couldn't remove {dispatcher_where(VOICE_FILE)} ({e}); nothing was changed.")
+        elif not write_json_atomic(dispatcher_file(VOICE_FILE), state):
+            raise BridgeError(f"Couldn't write {dispatcher_where(VOICE_FILE)}; nothing was changed.")
+        return result
+
+
+def stop_speaker(speaker):
+    """End the reading `speaker` names, only if that process is still the one recorded."""
+    if not speaker:
+        return
+    handle = open_process(speaker["pid"], QUERY | SYNCHRONIZE | TERMINATE)
+    try:
+        if handle and handle_start(handle) == speaker["start"]:
+            _kernel32()[2].TerminateProcess(handle, 1)
+            wait_handle(handle, 2)
+    finally:
+        close_handle(handle)
+
+
+def voice_folder(create=False):
+    """Where Pocket TTS's files are kept: nouez's folder (dispatcher_dir), voice, made if create.
+    OSError if it can't be used, or it is a link or a junction (checked_folder)."""
+    return checked_folder(dispatcher_dir(), "voice", create=create)
+
+
+def pocket_ready():
+    """The folder of a finished Pocket TTS install, or None: its ready.json is written only after
+    every file was checked and a test reading gave audio, and the folder is renamed into place with
+    it, so a stopped or failed download is never taken for one."""
+    try:
+        folder = checked_folder(voice_folder(), POCKET_VERSION)
+        record = read_json_file(os.path.join(folder, "ready.json"))
+        if not isinstance(record, dict) or record.get("version") != POCKET_VERSION:
+            return None
+        if all(os.path.isfile(os.path.join(folder, name)) for name in POCKET_FILES):
+            return folder
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def has_avx2():
+    """Whether Windows says this processor has AVX2, which this Pocket TTS build needs."""
+    import ctypes
+    return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))  # PF_AVX2_INSTRUCTIONS_AVAILABLE
+
+
+def fetch_file(url, path, size, sha256, cancel=None):
+    """Download `url`, one of POCKET_DOWNLOADS, to `path`, and check it is exactly `size` bytes with
+    that SHA-256; OSError (the partial file removed) when it isn't, and BridgeError when cancelled.
+    The only other way nouez makes a web request (verify.py static checks this). It sends no key or
+    sign-in, only nouez's name as the client, so it follows a redirect to another site (GitHub and
+    Hugging Face hand their files out from their download sites), over https only. A redirect
+    carries no sign-in header: urllib would copy a proxy's password to a site reached without it."""
+    if (url, size, sha256) not in {(u, n, h) for _, u, n, h in POCKET_DOWNLOADS}:
+        raise OSError(f"nouez makes no web request to {url}")
+    import hashlib
+    import urllib.request  # see web_opener
+
+    class HttpsRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if urllib.parse.urlsplit(newurl).scheme != "https":
+                return None  # urllib then raises HTTPError for the redirect itself
+            new = super().redirect_request(req, fp, code, msg, headers, newurl)
+            for name in [n for n in new.header_items() if n[0].lower() in ("authorization", "proxy-authorization")]:
+                new.remove_header(name[0])
+            return new
+    req = urllib.request.Request(url, headers={"User-Agent": f"nouez/{SERVER_VERSION}"})
+    digest, got = hashlib.sha256(), 0
+    try:
+        with urllib.request.build_opener(HttpsRedirect).open(req, timeout=DOWNLOAD_TIMEOUT) as r, \
+                open(path, "wb") as f:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise BridgeError("Cancelled while downloading the voice.")
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got > size:
+                    break
+                digest.update(chunk)
+                f.write(chunk)
+        if got != size or digest.hexdigest() != sha256:
+            raise OSError(f"{url} didn't match the pinned file ({got} bytes)")
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+
+
+def install_pocket(cancel=None, progress=None):
+    """Download and check Pocket TTS (POCKET_DOWNLOADS) into nouez's voice folder, unless it is
+    there. ("ready", folder), ("busy", why) when another nouez process is downloading it, or
+    ("failed", why). BridgeError when cancelled."""
+    folder = pocket_ready()
+    if folder:
+        return "ready", folder
+    if not has_avx2():
+        return "failed", "Windows reports no AVX2 on this processor, which Pocket TTS needs"
+    try:
+        lock = FileLock(os.path.join(voice_folder(create=True), "install.lock"), 0, "")
+        lock.__enter__()
+    except BridgeError:
+        return "busy", "another session is downloading it now"
+    except OSError as e:
+        return "failed", f"nouez's voice folder can't be used ({e})"
+    try:
+        folder = pocket_ready()  # finished while this one waited for the lock
+        if folder:
+            return "ready", folder
+        final = checked_folder(voice_folder(), POCKET_VERSION)
+        staging = checked_folder(voice_folder(), POCKET_VERSION + ".download")
+        for old in (staging, final):  # a stopped download, an install that lost its ready.json
+            if os.path.lexists(old):
+                shutil.rmtree(old)
+        os.makedirs(staging)
+        total = round(sum(size for _, _, size, _ in POCKET_DOWNLOADS) / 1e6)
+        for name, url, size, sha256 in POCKET_DOWNLOADS:
+            if progress:
+                progress(f"Downloading the voice ({total} MB in all): {name}")
+            fetch_file(url, os.path.join(staging, name), size, sha256, cancel)
+        import hashlib
+        import zipfile
+        exe_name, exe_size, exe_sha256 = POCKET_EXE
+        with zipfile.ZipFile(os.path.join(staging, "pocket-tts.zip")) as z:
+            data = z.read(exe_name)
+        if len(data) != exe_size or hashlib.sha256(data).hexdigest() != exe_sha256:
+            raise OSError("the program in the download isn't the pinned one")
+        with open(os.path.join(staging, "pocket-tts.exe"), "wb") as f:
+            f.write(data)
+        os.remove(os.path.join(staging, "pocket-tts.zip"))
+        with open(os.path.join(staging, "voice.yaml"), "w", encoding="utf-8") as f:
+            f.write(pocket_config(staging))
+        os.remove(os.path.join(staging, "kyutai.yaml"))
+        if progress:
+            progress("Checking the voice with a test reading")
+        pocket_test(staging, cancel)
+        if not write_json_atomic(os.path.join(staging, "ready.json"), {"version": POCKET_VERSION}):
+            raise OSError("its ready.json couldn't be written")
+        os.rename(staging, final)
+        return "ready", final
+    except BridgeError:
+        raise
+    except Exception as e:  # any failure leaves no ready.json: the next "on" downloads again
+        return "failed", f"its download or check failed ({e})"
+    finally:
+        lock.__exit__()
+
+
+def pocket_test(folder, cancel=None):
+    """Check that Pocket TTS in `folder` reads "Ready." aloud within POCKET_STALL seconds: OSError
+    when it fails or stalls, BridgeError when cancelled; its run is ended either way."""
+    import queue
+    done, job = queue.Queue(), KillOnCloseJob()
+
+    def run():
+        try:
+            done.put(b"".join(pocket_audio(folder, "Ready.", job)))
+        except Exception as e:
+            done.put(e)
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        for _ in range(POCKET_STALL * 4):
+            if cancel is not None and cancel.is_set():
+                raise BridgeError("Cancelled while checking the voice.")
+            try:
+                result = done.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if isinstance(result, Exception):
+                raise OSError(f"Pocket TTS failed a test reading ({result})")
+            if not result:
+                raise OSError("Pocket TTS gave no audio in a test reading")
+            return
+        raise OSError(f"Pocket TTS gave no audio in {POCKET_STALL} seconds in a test reading")
+    finally:
+        job.close()  # ends a run still going, which ends the thread reading it
+
+
+def pocket_config(staging):
+    """Kyutai's config for the model (kyutai.yaml in `staging`), with its weights and tokenizer as
+    the checked files beside it (named relative to the folder Pocket TTS runs in) and its fallback
+    weights line dropped: Pocket TTS then reads only nouez's files and never reaches Hugging Face."""
+    with open(os.path.join(staging, "kyutai.yaml"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    out, swapped = [], set()
+    for line in lines:
+        key = line.strip().split(":", 1)[0]
+        if key == "weights_path_without_voice_cloning":
+            continue
+        if key in ("weights_path", "tokenizer_path"):
+            file = "model.safetensors" if key == "weights_path" else "tokenizer.model"
+            line = line[:len(line) - len(line.lstrip())] + f"{key}: " + json.dumps(file)
+            swapped.add(key)
+        out.append(line)
+    if swapped != {"weights_path", "tokenizer_path"}:
+        raise OSError("the model's config isn't laid out as expected")
+    return "\n".join(out) + "\n"
+
+
+def pocket_process(folder, job):
+    """Start Pocket TTS in `folder`, with its files there, in `job` (in it before it runs), reading
+    its text from its input and writing a WAV to its output."""
+    env = {**os.environ, "HF_HUB_OFFLINE": "1"}
+    proc = subprocess.Popen(
+        [os.path.join(folder, "pocket-tts.exe"), "generate", "-q", "--config", os.path.join(folder, "voice.yaml"),
+         "--voice", "jane.safetensors", "--text=-", "--output-path", "-"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=folder,
+        creationflags=0x08000000 | 0x00000004)  # CREATE_NO_WINDOW | CREATE_SUSPENDED
+    if not (job.assign(proc) and job.resume(proc)):
+        proc.kill()
+        proc.wait()
+        raise OSError("Pocket TTS couldn't be tied to the reading")
+    return proc
+
+
+def read_exactly(stream, n):
+    data = b""
+    while len(data) < n:
+        chunk = stream.read(n - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def wav_audio(stream):
+    """The PCM bytes of a WAV stream as they come, in pieces. Pocket TTS writes a header whose
+    lengths are placeholders, so the audio is read to the stream's end, not by its stated size.
+    OSError unless it is 16-bit mono at 24 kHz, the format the player opens."""
+    head = read_exactly(stream, 12)
+    if len(head) < 12 or head[:4] != b"RIFF" or head[8:] != b"WAVE":
+        raise OSError("Pocket TTS's output isn't a WAV")
+    while True:
+        chunk = read_exactly(stream, 8)
+        if len(chunk) < 8:
+            raise OSError("Pocket TTS's WAV has no audio")
+        kind, size = chunk[:4], int.from_bytes(chunk[4:], "little")
+        if kind == b"data":
+            break
+        body = read_exactly(stream, size + (size & 1))
+        if kind == b"fmt " and body[:16] != (1).to_bytes(2, "little") + (1).to_bytes(2, "little") \
+                + (24000).to_bytes(4, "little") + (48000).to_bytes(4, "little") + (2).to_bytes(2, "little") \
+                + (16).to_bytes(2, "little"):
+            raise OSError("Pocket TTS's WAV isn't 16-bit mono at 24 kHz")
+    while True:
+        data = stream.read(1 << 15)
+        if not data:
+            return
+        yield data
+
+
+def pocket_audio(folder, text, job=None):
+    """Pocket TTS's audio for `text`, in pieces, from one run. OSError when it fails."""
+    own = job is None
+    job = job or KillOnCloseJob()
+    try:
+        proc = pocket_process(folder, job)
+        got = ended = False
+        try:
+            proc.stdin.write(text.encode("utf-8"))
+            proc.stdin.close()
+            for data in wav_audio(proc.stdout):
+                got = True
+                yield data
+            ended = True
+        finally:
+            if not ended:  # stopped early: it may still be writing into a pipe no one reads
+                proc.kill()
+            code = proc.wait()
+        if code or not got:
+            raise OSError(f"Pocket TTS ended with {code}" + ("" if got else " and no audio"))
+    finally:
+        if own:
+            job.close()
+
+
+def speech_pieces(text):
+    """The lines of speech_text's text, joined into pieces of at least POCKET_PIECE characters (the
+    last one may be shorter): Pocket TTS loads its model at each run (about a second and a half), so
+    a run per short line would leave gaps, and a piece is where Zira takes over if Pocket TTS fails."""
+    pieces, current = [], ""
+    for line in text.splitlines():
+        current = f"{current}\n{line}" if current else line
+        if len(current) >= POCKET_PIECE:
+            pieces.append(current)
+            current = ""
+    return pieces + ([current] if current else [])
+
+
+class Player:
+    """16-bit mono 24 kHz audio to Windows' default output device (winmm's waveOut), a few buffers
+    ahead. Each buffer is kept until Windows marks it done (WHDR_DONE)."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        class Format(ctypes.Structure):  # WAVEFORMATEX
+            _fields_ = [("wFormatTag", wintypes.WORD), ("nChannels", wintypes.WORD),
+                        ("nSamplesPerSec", wintypes.DWORD), ("nAvgBytesPerSec", wintypes.DWORD),
+                        ("nBlockAlign", wintypes.WORD), ("wBitsPerSample", wintypes.WORD), ("cbSize", wintypes.WORD)]
+
+        class Header(ctypes.Structure):  # WAVEHDR
+            pass
+        Header._fields_ = [("lpData", ctypes.c_void_p), ("dwBufferLength", wintypes.DWORD),
+                           ("dwBytesRecorded", wintypes.DWORD), ("dwUser", ctypes.c_size_t),
+                           ("dwFlags", wintypes.DWORD), ("dwLoops", wintypes.DWORD),
+                           ("lpNext", ctypes.POINTER(Header)), ("reserved", ctypes.c_size_t)]
+        self.ctypes, self.Header = ctypes, Header
+        w = self.winmm = ctypes.WinDLL("winmm")
+        for f in ("waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader"):
+            getattr(w, f).argtypes = [wintypes.HANDLE, ctypes.POINTER(Header), wintypes.UINT]
+        w.waveOutOpen.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.UINT, ctypes.POINTER(Format),
+                                  ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+        w.waveOutClose.argtypes = w.waveOutReset.argtypes = [wintypes.HANDLE]
+        fmt = Format(1, 1, 24000, 48000, 2, 16, 0)
+        self.handle = wintypes.HANDLE()
+        if w.waveOutOpen(ctypes.byref(self.handle), 0xFFFFFFFF, ctypes.byref(fmt), 0, 0, 0):  # WAVE_MAPPER
+            raise OSError("the audio output couldn't be opened")
+        self.queued = []
+
+    def _reap(self, keep):
+        while len(self.queued) > keep:
+            buf, header = self.queued[0]
+            if not header.dwFlags & 1:  # WHDR_DONE
+                time.sleep(0.02)
+                continue
+            self.winmm.waveOutUnprepareHeader(self.handle, self.ctypes.byref(header), self.ctypes.sizeof(header))
+            self.queued.pop(0)
+
+    def play(self, data):
+        data = data[:len(data) & ~1]
+        if not data:
+            return
+        self._reap(8)
+        buf = self.ctypes.create_string_buffer(data, len(data))
+        header = self.Header()
+        header.lpData = self.ctypes.cast(buf, self.ctypes.c_void_p)
+        header.dwBufferLength = len(data)
+        size = self.ctypes.sizeof(header)
+        if self.winmm.waveOutPrepareHeader(self.handle, self.ctypes.byref(header), size) \
+                or self.winmm.waveOutWrite(self.handle, self.ctypes.byref(header), size):
+            raise OSError("the audio couldn't be played")
+        self.queued.append((buf, header))
+
+    def finish(self):
+        """Wait for what was queued to play out, then close."""
+        self._reap(0)
+        self.winmm.waveOutClose(self.handle)
+
+
+def read_aloud(text, zira_job):
+    """Read `text` aloud: in Pocket TTS when it is installed, a piece at a time, the next one made
+    while one plays; from the first piece it fails on (an exit, a bad WAV, or no audio for
+    POCKET_STALL seconds), and when it isn't installed, in Zira."""
+    import queue
+    pieces = speech_pieces(text)
+    folder = pocket_ready()
+    failed_at = 0
+    if folder:
+        audio, at = queue.Queue(maxsize=64), [0]
+        job = KillOnCloseJob()
+
+        def make():
+            try:
+                for i, piece in enumerate(pieces):
+                    at[0] = i
+                    for data in pocket_audio(folder, piece, job):
+                        audio.put(data)
+                audio.put(None)
+            except Exception as e:
+                log("speak: Pocket TTS failed:", e)
+                audio.put(OSError())
+        threading.Thread(target=make, daemon=True).start()
+        player = None
+        try:
+            while True:
+                try:
+                    data = audio.get(timeout=POCKET_STALL)
+                except queue.Empty:
+                    raise OSError("no audio from Pocket TTS") from None
+                if isinstance(data, OSError):
+                    raise data
+                if data is None:
+                    break
+                player = player or Player()
+                player.play(data)
+            failed_at = len(pieces)
+        except OSError:
+            failed_at = at[0]
+        finally:
+            job.close()  # ends a run still going (one that stalled)
+            if player:
+                player.finish()
+    rest = "\n".join(pieces[failed_at:])
+    if rest:
+        zira(rest, zira_job)
+
+
+def zira(text, job):
+    """Read `text` in Windows' speech (Zira, or the default voice), in `job`, until it ends."""
+    proc = subprocess.Popen(
+        [system_program(r"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile", "-NonInteractive",
+         "-Command", SPEAK_SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000004)  # CREATE_NO_WINDOW | CREATE_SUSPENDED
+    if not (job.assign(proc) and job.resume(proc)):
+        proc.kill()
+        proc.wait()
+        return
+    proc.communicate(text.encode("utf-8"))
+
+
+_voice_offs, _voice_offs_lock = [0], threading.Lock()  # SpokenReplies calls that turned voice off, so far
+
+
+def spoken_replies(args, cancel=None, progress=None):
+    if os.name != "nt":
+        raise BridgeError("Spoken replies work on Windows only.")
+    me = serving_claude()
+    if not me:
+        raise BridgeError("nouez couldn't tell which Claude Code session it serves, so it changed nothing.")
+    on = args.get("on")
+    if on is not None and not isinstance(on, bool):
+        raise BridgeError("on must be true or false.")
+    note = "" if plugin_marker() else (" This nouez isn't the Claude Code plugin, whose hook reads the replies: "
+                                       "nothing will be read until nouez is installed as the plugin.")
+    if on is None:
+        state = voice_state()
+        now = any(e == list(me) and process_start(e[0]) == e[1] for e in state["on"])
+        voice = "Pocket TTS's jane voice" if pocket_ready() else "Windows' Zira voice"
+        return (f"Spoken replies are on for this session, in {voice}." if now
+                else "Spoken replies are off for this session.") + note
+    if not on:
+        with _voice_offs_lock:  # an "on" still downloading in this session then turns nothing on
+            _voice_offs[0] += 1
+    offs = _voice_offs[0]
+    voice, rest = "Pocket TTS's jane voice (Kyutai)", " If Pocket TTS fails partway, Zira reads the rest."
+    if on:
+        status, why = install_pocket(cancel, progress)
+        if status == "busy":
+            return ("The voice isn't ready yet: " + why + ". Spoken replies weren't turned on; ask again "
+                    "when it is done (a minute or two).")
+        if cancel is not None and cancel.is_set():
+            raise BridgeError("Cancelled; spoken replies weren't turned on.")
+        if status == "failed":
+            voice, rest = (f"Windows' Zira voice (the default voice where Zira isn't installed), since Pocket TTS "
+                           f"isn't available: {why}"), ""
+
+    def change(state):
+        if on and _voice_offs[0] != offs:
+            return False  # turned off while this one downloaded
+        state["on"] = [e for e in state["on"] if e != list(me)] + ([list(me)] if on else [])
+        speaker = state["speaker"]
+        if not on and speaker and speaker["for"] == list(me):
+            stop_speaker(speaker)
+            state["speaker"] = None
+        return True
+    if not update_voice(change):
+        return ("Spoken replies were turned off in this session while the voice downloaded, so they weren't "
+                "turned on." + note)
+    if not on:
+        return "Spoken replies are off for this session; any reading of its replies was stopped." + note
+    return (f"Spoken replies are on for this session: from its next reply, each reply it finishes is read aloud "
+            f"in {voice}, on this computer's default audio device, so whoever is near it (or wears its "
+            "headphones) hears it. Code blocks are read as \"code omitted\". A newer reply, from any session, "
+            f"stops the one being read.{rest} It stays on until turned off or this Claude Code process ends: "
+            "/clear keeps it, a resumed conversation starts silent." + note)
+
+
+def run_speak(words=()):
+    """`server.py speak [ns]`: the Stop hook's reading (hooks/speak.py runs it when a session has spoken
+    replies on, with when it started, in ns since the epoch). Reads the hook's input, and when this
+    session has them on and no reading started later, ends the reading under way, records this
+    process as the one reading, and reads this reply until it ends or a newer one ends it. Always
+    exits 0."""
+    since = int(words[0]) if len(words) == 1 and words[0].isdigit() else time.time_ns()
+    try:
+        data = json.loads(sys.stdin.buffer.read(16 << 20).decode("utf-8", "replace"))
+        text = speech_text(data.get("last_assistant_message")) if isinstance(data, dict) else ""
+    except (OSError, ValueError, RecursionError):
+        return 0
+    if os.name != "nt" or not text:
+        return 0
+    me = serving_claude()
+    if not me:
+        return 0
+    start = process_start(os.getpid())
+    if start is None:  # a reading nothing could stop later: not started
+        return 0
+
+    def change(state):
+        if list(me) not in state["on"] or since <= state["latest"]:
+            return False  # off, or a newer reply is already being read
+        state["latest"] = since
+        stop_speaker(state["speaker"])
+        state["speaker"] = {"pid": os.getpid(), "start": start, "for": list(me)}
+        return True
+    try:
+        if not update_voice(change):
+            return 0
+        job = KillOnCloseJob()  # what this reading starts ends with it, also when a newer reply ends it
+    except (BridgeError, OSError) as e:
+        log("speak:", e)
+        return 0
+    try:
+        read_aloud(text, job)
+    except Exception as e:
+        log("speak:", e)
+    finally:
+        job.close()
+    return 0
+
+
 def computer_status(args, cancel=None, progress=None):
     if os.name != "nt":
         raise BridgeError("ComputerStatus reads Windows' counters, so it works on Windows only.")
@@ -17564,6 +18262,22 @@ def tool_schemas():
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
+    {
+        "name": "SpokenReplies",
+        "description": (
+            "Spoken replies on this computer, for \"turn on voice\" or \"turn off voice\": while on, each reply "
+            "this session finishes is read aloud on the computer's speakers. on: true turns it on for this "
+            "session, false turns it off and stops any reading of this session's; without on, says whether it "
+            "is on. The voice is Kyutai's Pocket TTS (jane): the first time it is turned on, nouez downloads it "
+            "(about 76 MB, pinned files, checked) and the call returns once it is ready, or turns on with "
+            "Windows' Zira voice and says why when it can't be used. Windows only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"on": {"type": "boolean", "description": "true: on for this session; false: off."}},
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+    },
     ]
 
 
@@ -17588,6 +18302,7 @@ HANDLERS = {
     "RestoreClaudeConfig": restore_claude_config,
     "NouezStatus": nouez_status,
     "ComputerStatus": computer_status,
+    "SpokenReplies": spoken_replies,
 }
 # Who may call each tool, by dispatcher_identity: "no" is a session that isn't the phone dispatcher's,
 # "yes" the dispatcher's, "unknown" one nouez can't tell. A tool with no row is listed nowhere and
@@ -17614,6 +18329,7 @@ ROLES = {
     "RestoreClaudeConfig": ANYWHERE,
     "NouezStatus": ANYWHERE,
     "ComputerStatus": ANYWHERE,
+    "SpokenReplies": PROJECT_ONLY,
 }
 
 
@@ -21816,6 +22532,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["hook"]:
         sys.stdout.reconfigure(encoding="utf-8")
         sys.exit(run_hook())
+    if sys.argv[1:2] == ["speak"]:  # the plugin's Stop hook, through hooks/speak.py
+        sys.exit(run_speak(sys.argv[2:]))
     if sys.argv[1:] == ["guard"]:  # a no-op: sessions still on the old hooks.json (before 0.33) call it
         sys.exit(0)
     if sys.argv[1:2] == ["setup"]:
